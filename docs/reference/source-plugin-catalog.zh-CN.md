@@ -38,7 +38,7 @@
 | thirdparty | 书迷楼 (`shumilou_co`) | 0.1.1 | zh-CN | none | auto | 3/1200ms |
 | thirdparty | 书迷楼 (`shumilou_top`) | 0.1.2 | zh-CN | none | auto | 6/800ms |
 | thirdparty | 思兔阅读 (`sto_com`) | 0.1.2 | zh-CN | none | auto | 6/700ms |
-| thirdparty | 速读谷 (`sudugu_org`) | 0.1.4 | zh-CN | none | auto | 3/1200ms |
+| thirdparty | 速读谷 (`sudugu_org`) | 0.1.6 | zh-CN | none | auto | 3/1200ms |
 | thirdparty | 随心看 (`suixkan_com`) | 0.1.0 | zh-CN | none | auto | 3/1200ms |
 | thirdparty | 天天看书网 (`ttkan_co`) | 0.1.2 | zh-CN | none | always (required) | 6/600ms |
 | thirdparty | 台灣小說網 (`twkan_com`) | 0.1.8 | zh-CN | optional | auto | 3/1000ms |
@@ -656,10 +656,10 @@
 
 - 目录：`plugins/sources/thirdparty/sudugu_org`；展示名称：速读谷
 - 实现：[`source.py`](../../plugins/sources/thirdparty/sudugu_org/source.py)；说明：[`README.md`](../../plugins/sources/thirdparty/sudugu_org/README.md)
-- 分类：`thirdparty`；版本：`0.1.4`；作者：`Yunwei`
+- 分类：`thirdparty`；版本：`0.1.6`；作者：`Yunwei`
 - 语言：`zh-CN`；默认启用：`True`；优先级：`50`
-- 主地址：`https://www.sudugu.org`、`https://www.sudugu.co`
-- 域名：`sudugu.org`、`sudugu.co`
+- 主地址：`https://www.suduguu.com`、`https://www.sudugu520.com`
+- 域名：`suduguu.com`、`sudugu520.com`
 - 能力：`search`、`detail`、`toc`、`chapter`
 - 标签：`html`、`no-login`、`proxy`、`rate_limit`
 - 登录：模式 `none`；Cookie 域名：未声明

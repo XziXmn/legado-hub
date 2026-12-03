@@ -1,20 +1,28 @@
 keyword: 凡人修仙传
 fixtures:
   search:
-    url: https://www.sudugu.co/modules/article/search.php
+    url: https://www.suduguu.com/i/sor.aspx
     file: search.html
   detail:
-    url: https://www.sudugu.co/191/
+    url: https://www.suduguu.com/128/
     file: detail.html
   toc:
-    url: https://www.sudugu.co/191/
+    url: https://www.suduguu.com/128/
     file: toc.html
   chapter:
-    url: https://www.sudugu.cc/191/176597.html
+    url: https://www.suduguu.com/128/10643.html
     file: chapter.html
 extraFixtures:
-  - url: https://www.sudugu.cc/191/176598.html
-    file: chapter_real.html
+  - url: https://www.suduguu.com/128/p-2.html
+    file: toc-2.html
+  - url: https://www.suduguu.com/128/p-3.html
+    file: toc-3.html
+  - url: https://www.suduguu.com/128/10643-2.html
+    file: chapter-2.html
+  - url: https://www.suduguu.com/128/10643-3.html
+    file: chapter-3.html
+  - url: https://www.suduguu.com/128/10643-4.html
+    file: chapter-4.html
 expect:
   search:
     minResults: 1
@@ -24,11 +32,13 @@ expect:
     author: 忘语
     hasTocUrl: true
   toc:
-    minChapters: 800
+    complete: true
+    expectedCount: 2512
+    minChapters: 2000
     firstTitleContains: 第1章
-    lastTitleContains: 通宝决
+    lastTitleContains: 玄界之门
     requireUniqueChapterUrls: true
     requireSequentialIndexes: true
   chapter:
-    minContentLength: 500
+    minContentLength: 1500
     titleContains: 第1章
