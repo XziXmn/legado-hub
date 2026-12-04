@@ -279,16 +279,20 @@ def _public_chapter_response(result: dict, *, chapter_id: str) -> dict:
         "isPaid": bool(result.get("isPaid", is_vip)),
         "isPay": bool(result.get("isPay", is_vip and not preview_only)),
         "previewOnly": preview_only,
+        "contentRevision": str(result.get('contentRevision', '') or ''),
         "extra": safe_extra,
     }
 
 
 async def _chapter_reviews(chapter_id: str, *, catalog: Catalog | None = None) -> dict:
-    cached = chapter_review_cache.get(chapter_id)
+    revision = library_books_service.chapter_content_revision(chapter_id)
+    cache_key = chapter_id + "@" + revision if revision else chapter_id
+    cached = chapter_review_cache.get(cache_key)
     if cached is not None:
         return cached
     reviews = await (catalog or Catalog()).chapter_reviews(chapter_id)
-    chapter_review_cache.set(chapter_id, reviews)
+    if library_books_service.chapter_content_revision(chapter_id) == revision:
+        chapter_review_cache.set(cache_key, reviews)
     return reviews
 
 
@@ -492,9 +496,10 @@ async def get_chapter(request: Request, chapter_id: str, reviewBubbles: str | No
                 with reading_access_limiter.guard(user.user_id, "reviews"):
                     reviews = await _chapter_reviews(chapter_id, catalog=catalog)
                 view_url = f"{get_public_base_url(request)}/api/legado/chapter/{chapter_id}/reviews/view"
-                response["content"] = decorate_legado_max_content(
-                    response["content"], reviews, view_url=view_url
-                )
+                if reviews.get('contentRevision', '') == result.get('contentRevision', ''):
+                    response["content"] = decorate_legado_max_content(
+                        response["content"], reviews, view_url=view_url
+                    )
             except Exception:
                 logger.warning("Unable to decorate Legado Max reviews for %s", chapter_id, exc_info=True)
         return response

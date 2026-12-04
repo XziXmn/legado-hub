@@ -103,6 +103,8 @@ def test_reading_rate_and_concurrency_limits_are_bounded() -> None:
 
 
 def test_injection_and_amplification_inputs_are_rejected_before_work(monkeypatch) -> None:
+    # Literal keywords should be checked against the isolated library without remote sources.
+    monkeypatch.setattr("app.api.subscribe._third_party_search_source_ids", lambda _service: [])
     token, _ = _bearer_identity()
     client = TestClient(app)
     headers = {"Authorization": f"Bearer {token}"}

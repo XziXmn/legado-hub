@@ -145,6 +145,7 @@ async def chapter_reviews(scheduler: Any, chapter_id: str) -> dict[str, Any]:
             mapped_chapter_id=source_chapter_id,
             mapping_reason="chapter_not_published",
         )
+    txt_reviews = shared_chapter.get('txtReviews')
     try:
         mapped_source_id, mapped_chapter_url = decode_chapter_id(source_chapter_id)
     except Exception:
@@ -154,12 +155,16 @@ async def chapter_reviews(scheduler: Any, chapter_id: str) -> dict[str, Any]:
             mapping_reason="invalid_source_chapter",
         )
 
-    result, mapped_source_id, mapping_reason = await _review_operation(
-        scheduler,
-        "chapter_reviews",
-        mapped_source_id,
-        mapped_chapter_url,
-    )
+    try:
+        result, mapped_source_id, mapping_reason = await _review_operation(
+            scheduler, "chapter_reviews", mapped_source_id, mapped_chapter_url)
+    except Exception:
+        if not isinstance(txt_reviews, dict):
+            raise
+        result, mapping_reason = {'debug': {'error': '热评暂不可用'}}, 'txt_saved_mapping'
+    if isinstance(txt_reviews, dict) and (result.get('debug') or {}).get('error'):
+        return {**txt_reviews, 'chapterId': chapter_id, 'mappedChapterId': source_chapter_id,
+                'contentRevision': shared_chapter.get('contentRevision', '')}
     source_chapter_id = encode_chapter_id(mapped_source_id, mapped_chapter_url)
 
     aggregate_book_id = str(payload.get("aggregateBookId") or "")
@@ -183,11 +188,12 @@ async def chapter_reviews(scheduler: Any, chapter_id: str) -> dict[str, Any]:
         "mappedChapterId": source_chapter_id,
         "mappedSourceId": mapped_source_id,
         "mappingReason": mapping_reason,
-        "paragraphs": result.get("paragraphs", {}),
+        "contentRevision": shared_chapter.get('contentRevision', ''),
+        "paragraphs": {} if isinstance(txt_reviews, dict) else result.get("paragraphs", {}),
         "hotParagraphReviews": hot_reviews,
         "chapterEndHot": result.get("chapterEndHot", []),
         "chapterEnd": result.get("chapterEnd", []),
-        "authorReviews": result.get("authorReviews", []),
+        "authorReviews": [] if isinstance(txt_reviews, dict) else result.get("authorReviews", []),
         "summary": dict(result.get("summary", {})) if isinstance(result.get("summary"), dict) else {},
         "debug": {
             **(result.get("debug", {}) if isinstance(result.get("debug"), dict) else {}),
@@ -285,6 +291,10 @@ async def paragraph_reviews(
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
+    if library_books_service.chapter_content_revision(chapter_id):
+        result = await page_hot_reviews(scheduler, chapter_id, [paragraph_id], page=page, page_size=page_size)
+        result['paragraphId'] = paragraph_id
+        return result
     result = await _paged_review_operation(
         scheduler,
         chapter_id,

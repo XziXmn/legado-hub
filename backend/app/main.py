@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from app import config
-from app.api import health, legado, console, auth, subscribe
+from app.api import health, legado, console, auth, subscribe, txt_imports
 from app.services.shared_book_scheduler import SharedBookScheduler
 from app.services.source_ping_scheduler import SourcePingScheduler
 from app.storage.db import initialize_database
@@ -118,6 +118,8 @@ async def lifespan(app: FastAPI):
     aggregate_task = asyncio.create_task(shared_book_scheduler.run_forever(stop_event))
     ping_task = asyncio.create_task(SourcePingScheduler().run_forever(stop_event))
     lexicon_task = asyncio.create_task(_update_lexicon_on_startup())
+    from app.services.txt_import_service import TxtImportService
+    txt_task = asyncio.create_task(TxtImportService().run_forever(stop_event))
     try:
         yield
     finally:
@@ -125,6 +127,11 @@ async def lifespan(app: FastAPI):
         aggregate_task.cancel()
         ping_task.cancel()
         lexicon_task.cancel()
+        txt_task.cancel()
+        try:
+            await txt_task
+        except asyncio.CancelledError:
+            pass
         try:
             await aggregate_task
         except asyncio.CancelledError:
@@ -223,6 +230,8 @@ def create_app(
         app.include_router(auth.router)
         app.include_router(subscribe.router)
         app.include_router(console.console_router)
+
+    app.include_router(txt_imports.router)
 
     # Serve React console frontend.
     if FRONTEND_DIST.exists():

@@ -85,6 +85,7 @@ export interface SubscribeCardResponse {
 export type ChapterReviewTab = "chapter" | "paragraph"
 
 export interface ChapterReviewsResponse {
+  contentRevision?: string
   chapterEnd?: Array<Record<string, unknown>>
   chapterEndHot?: Array<Record<string, unknown>>
   authorReviews?: Array<Record<string, unknown>>
@@ -263,7 +264,23 @@ function normalizeSearchCards(data: any): any {
   }
 }
 
+export interface TxtImportEligibility {
+  enabled: boolean; canUpload: boolean; reasonMessage: string; latestJobId: string; history?: { job_id: string; status: string }[]
+}
+export interface TxtImportJob {
+  jobId: string; status: string; error: string; canRollback: boolean; canCancel: boolean
+  cancelRequested: boolean; encoding: string
+  report: { txtChapters?: number; officialChapters?: number; appliedChapters?: number; skippedChapters?: number; hotAnchors?: number; matchedAnchors?: number }
+  chapters?: { chapterIndex: number; title: string; status: string; reason: string; detail: { reviewState?: string; hotAnchors?: number; matchedAnchors?: number } }[]
+}
+
 export const api = {
+  txtImports: {
+    eligibility: (bookId: string): Promise<TxtImportEligibility> => fetchApiJson(`/subscribe/books/${encodeURIComponent(bookId)}/txt-imports/eligibility`),
+    job: (bookId: string, jobId: string): Promise<TxtImportJob> => fetchApiJson(`/subscribe/books/${encodeURIComponent(bookId)}/txt-imports/${jobId}`),
+    upload: (bookId: string, file: File, encoding: string): Promise<TxtImportJob> => fetchApiJson(`/subscribe/books/${encodeURIComponent(bookId)}/txt-imports?${new URLSearchParams({filename:file.name, encoding})}`, {method: 'POST', headers: {'Content-Type':'text/plain'}, body:file}),
+    action: (bookId: string, jobId: string, action: 'cancel' | 'rollback') => fetchApiJson(`/subscribe/books/${encodeURIComponent(bookId)}/txt-imports/${jobId}/${action}`, {method:'POST'}),
+  },
   status: (): Promise<any> => fetchJson("/status"),
 
   plugins: (): Promise<any> => fetchJson("/plugins"),

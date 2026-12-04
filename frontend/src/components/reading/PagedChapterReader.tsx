@@ -24,6 +24,7 @@ interface PagedChapterReaderProps {
   bookTitle: string
   bookAuthor: string
   previewMode: boolean
+  contentRevision?: string
   content?: string | null
   contentLoading: boolean
   contentError: unknown
@@ -156,6 +157,7 @@ export function PagedChapterReader({
   previewMode,
   content,
   contentLoading,
+  contentRevision,
   contentError,
   onRetryContent,
 }: PagedChapterReaderProps) {
@@ -175,7 +177,7 @@ export function PagedChapterReader({
     [content],
   )
   const reviewsQuery = useQuery<ChapterReviewsResponse>({
-    queryKey: ["reading", "chapter-reviews", chapterId],
+    queryKey: ["reading", "chapter-reviews", chapterId, content],
     queryFn: () => api.reading.chapterReviews(chapterId),
     enabled: open && Boolean(chapterId),
     retry: false,
@@ -219,7 +221,8 @@ export function PagedChapterReader({
 
   useLayoutEffect(() => {
     const columns = columnsRef.current
-    const reviews = reviewsQuery.data?.hotParagraphReviews || []
+    const sameVersion = (reviewsQuery.data?.contentRevision || '') === (contentRevision || '')
+    const reviews = sameVersion ? reviewsQuery.data?.hotParagraphReviews || [] : []
     if (!open || !columns || !viewportElement || !pageWidth || !reviews.length) {
       setPageReviewSummaries((current) => current.length ? [] : current)
       return
@@ -260,7 +263,7 @@ export function PagedChapterReader({
     }
 
     setPageReviewSummaries((current) => samePageReviewSummaries(current, next) ? current : next)
-  }, [currentPage, open, pageCount, pageWidth, paragraphs, reviewsQuery.data, viewportElement])
+  }, [currentPage, open, pageCount, pageWidth, paragraphs, reviewsQuery.data, viewportElement, contentRevision])
 
   useEffect(() => {
     if (!open || reviewTab) return
