@@ -27,6 +27,11 @@ PORT = 8765
 ADMIN_PORT = 8766
 
 
+def txt_import_dir(db_path: Path | None = None) -> Path:
+    """Keep import versions alongside the selected database, including test stores."""
+    return Path(db_path or DB_PATH).parent / "txt_imports"
+
+
 def read_secret(name: str) -> str:
     """Read a secret from NAME or NAME_FILE, rejecting ambiguous configuration."""
     value = os.getenv(name, "")

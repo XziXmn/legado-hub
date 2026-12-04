@@ -7,7 +7,7 @@ from pathlib import Path
 
 from app.config import DATA_DIR, DB_PATH
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -460,6 +460,76 @@ CREATE TABLE IF NOT EXISTS aggregate_source_snapshot_runs (
 
 CREATE INDEX IF NOT EXISTS idx_aggregate_source_snapshot_runs_book
     ON aggregate_source_snapshot_runs (aggregate_book_id, status);
+CREATE TABLE IF NOT EXISTS txt_toc_generations (
+    aggregate_book_id TEXT PRIMARY KEY REFERENCES aggregate_book_tasks(aggregate_book_id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS txt_toc_insert AFTER INSERT ON aggregate_chapter_tasks
+BEGIN
+    INSERT INTO txt_toc_generations(aggregate_book_id,generation)
+        SELECT NEW.aggregate_book_id,1 WHERE EXISTS(SELECT 1 FROM aggregate_book_tasks WHERE aggregate_book_id=NEW.aggregate_book_id)
+        ON CONFLICT(aggregate_book_id) DO UPDATE SET generation=generation+1;
+END;
+CREATE TRIGGER IF NOT EXISTS txt_toc_delete AFTER DELETE ON aggregate_chapter_tasks
+BEGIN
+    INSERT INTO txt_toc_generations(aggregate_book_id,generation)
+        SELECT OLD.aggregate_book_id,1 WHERE EXISTS(SELECT 1 FROM aggregate_book_tasks WHERE aggregate_book_id=OLD.aggregate_book_id)
+        ON CONFLICT(aggregate_book_id) DO UPDATE SET generation=generation+1;
+END;
+CREATE TRIGGER IF NOT EXISTS txt_toc_update AFTER UPDATE OF chapter_index,source_chapter_id,title,volume_name,source_word_count ON aggregate_chapter_tasks WHEN OLD.chapter_index IS NOT NEW.chapter_index OR OLD.source_chapter_id IS NOT NEW.source_chapter_id OR OLD.title IS NOT NEW.title OR OLD.volume_name IS NOT NEW.volume_name OR OLD.source_word_count IS NOT NEW.source_word_count
+BEGIN
+    INSERT INTO txt_toc_generations(aggregate_book_id,generation)
+        SELECT NEW.aggregate_book_id,1 WHERE EXISTS(SELECT 1 FROM aggregate_book_tasks WHERE aggregate_book_id=NEW.aggregate_book_id)
+        ON CONFLICT(aggregate_book_id) DO UPDATE SET generation=generation+1;
+END;
+CREATE TABLE IF NOT EXISTS txt_import_jobs (
+    job_id TEXT PRIMARY KEY,
+    aggregate_book_id TEXT NOT NULL REFERENCES aggregate_book_tasks(aggregate_book_id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    actor_role TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'receiving',
+    file_hash TEXT NOT NULL DEFAULT '',
+    encoding TEXT NOT NULL DEFAULT '',
+    toc_revision TEXT NOT NULL,
+    toc_generation INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    report_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_txt_import_book ON txt_import_jobs(aggregate_book_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_txt_import_active_book ON txt_import_jobs(aggregate_book_id)
+    WHERE status IN ('receiving','queued','parsing','matching','publishing','waiting','rolling_back');
+CREATE TABLE IF NOT EXISTS txt_import_chapters (
+    job_id TEXT NOT NULL REFERENCES txt_import_jobs(job_id) ON DELETE CASCADE,
+    chapter_id TEXT NOT NULL REFERENCES aggregate_chapter_tasks(chapter_id) ON DELETE CASCADE,
+    chapter_index INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    version_id TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY(job_id, chapter_id)
+);
+CREATE TABLE IF NOT EXISTS txt_chapter_versions (
+    version_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES txt_import_jobs(job_id) ON DELETE CASCADE,
+    chapter_id TEXT NOT NULL REFERENCES aggregate_chapter_tasks(chapter_id) ON DELETE CASCADE,
+    previous_version TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL,
+    length INTEGER NOT NULL,
+    reviews_json TEXT NOT NULL,
+    previous_row_json TEXT NOT NULL,
+    published_row_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_txt_versions_job ON txt_chapter_versions(job_id);
+CREATE TABLE IF NOT EXISTS txt_chapter_current (
+    chapter_id TEXT PRIMARY KEY REFERENCES aggregate_chapter_tasks(chapter_id) ON DELETE CASCADE,
+    version_id TEXT NOT NULL REFERENCES txt_chapter_versions(version_id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_txt_current_version ON txt_chapter_current(version_id);
 """
 
 

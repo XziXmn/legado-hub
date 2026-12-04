@@ -486,6 +486,11 @@ export function SettingsPage() {
         </TabsContent>
 
         <TabsContent value="system" className={tabPanelClass}>
+          <SettingsCard title="实验功能" description="默认关闭。开启后用户可为已订阅且官方目录就绪的书籍上传整本 TXT。">
+            <SettingRow title="整本 TXT 导入与热评匹配" description="匹配通过后直接更新共享正文和可定位热评，所有订阅者生效。关闭后停止新上传和导入的后续处理，已应用内容仍可回退。">
+              <Switch aria-label="整本 TXT 导入与热评匹配" checked={local.experimental?.completedBookTxtImportEnabled === true} onCheckedChange={(checked) => setLocal({ experimental: { completedBookTxtImportEnabled: checked } })} />
+            </SettingRow>
+          </SettingsCard>
           <SettingsCard title="订阅配额" description="共享入库资源的全局边界，仅管理员可调整。">
             <SettingRow title="每用户活跃订阅上限" description="统计处理中和已暂停的个人订阅。">
               <Input

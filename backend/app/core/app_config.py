@@ -369,6 +369,10 @@ class AppConfig:
         return SubscriptionConfig.from_dict(self._section("subscription"))
 
     @property
+    def completed_book_txt_import_enabled(self) -> bool:
+        return self._section("experimental").get("completedBookTxtImportEnabled") is True
+
+    @property
     def chapter_comment(self) -> ChapterCommentConfig:
         return ChapterCommentConfig.from_dict(self._section("chapterComment"))
 

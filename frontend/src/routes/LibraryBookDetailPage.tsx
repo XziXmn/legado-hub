@@ -1,3 +1,4 @@
+import { TxtImportCard } from "@/components/TxtImportCard"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useNavigate, useParams } from "react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -444,6 +445,8 @@ export function LibraryBookDetailPage() {
         </div>
       </div>
 
+      <TxtImportCard bookId={bookId!} disabled={maintenanceBusy} />
+
       {/* Metadata + Source Map */}
       <div className={isAdmin ? "grid lg:grid-cols-2 gap-6" : "w-full"}>
         <Card className="min-w-0">
@@ -664,7 +667,7 @@ export function LibraryBookDetailPage() {
                               className="ml-1.5 text-xs px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 align-middle"
                               title={c.manualSourceName ? `人工采纳自：${c.manualSourceName}，自动更新不会覆盖` : "人工采纳，自动更新不会覆盖"}
                               data-testid="manual-supplement-badge"
-                            >人工</span>
+                            >{c.manualSourceName === "用户上传 TXT" ? "TXT 导入" : "人工"}</span>
                           )}
                         </TableCell>
                         <TableCell>
@@ -799,6 +802,7 @@ export function LibraryBookDetailPage() {
         bookAuthor={book.displayAuthor}
         previewMode={previewMode}
         content={chapterBodyQuery.data?.content}
+        contentRevision={chapterBodyQuery.data?.contentRevision}
         contentLoading={chapterBodyQuery.isLoading}
         contentError={chapterBodyQuery.error}
         onRetryContent={() => { void chapterBodyQuery.refetch() }}

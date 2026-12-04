@@ -71,6 +71,19 @@ def _write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _require_no_txt_version(book_id: str, chapter_index: int | None = None):
+    with library_books_service._conn() as conn:
+        if conn.execute("SELECT 1 FROM txt_import_jobs WHERE aggregate_book_id=? AND status IN ('receiving','queued','parsing','matching','publishing','waiting','rolling_back')", (book_id,)).fetchone():
+            raise HTTPException(409, '请等待 TXT 导入结束或取消后再执行正文维护')
+        sql = 'SELECT 1 FROM txt_chapter_current c JOIN aggregate_chapter_tasks t ON c.chapter_id=t.chapter_id WHERE t.aggregate_book_id=?'
+        params = [book_id]
+        if chapter_index is not None:
+            sql += ' AND t.chapter_index=?'
+            params.append(chapter_index)
+        if conn.execute(sql, params).fetchone():
+            raise HTTPException(409, '请先回退当前 TXT 导入，再执行正文维护')
+
+
 def _aggregate_book_settings(payload: str) -> dict:
     try:
         return json.loads(payload or "{}")
@@ -455,6 +468,8 @@ def _list_shared_library_book_chapters(
     except Exception:
         db_rows = {}
 
+    _, _, shared_records = library_books_service._shared_chapter_catalog(book_id, book=book)
+    txt_records = {r['chapterIndex']: r for r in shared_records if r.get('contentRevision')}
     items: list[dict[str, Any]] = []
     entries_by_index = {
         int(entry.get("index", 0) or 0): entry
@@ -470,6 +485,9 @@ def _list_shared_library_book_chapters(
             db_row = {}
         if not entry and not db_row:
             continue
+        txt_record = txt_records.get(chapter_index)
+        if txt_record:
+            entry = {**entry, 'status':'supplemented', 'sourceId':'uploaded_txt'}
         task_status = str(db_row.get("status") or "pending")
         chapter_status = str(entry.get("status") or task_status)
         chapter_title = str(entry.get("title") or db_row.get("title") or "")
@@ -483,8 +501,8 @@ def _list_shared_library_book_chapters(
         preview_only = bool(db_row.get("preview_only") or False)
         source_word_count = int(db_row.get("source_word_count") or 0)
         processed_at = str(db_row.get("last_processed_at") or db_row.get("updated_at") or "")
-        if file_name:
-            chapter_path = storage.shared_book_dir(book_name=book_name, author=author) / file_name
+        if file_name or txt_record:
+            chapter_path = txt_record['_chapterPath'] if txt_record else storage.shared_book_dir(book_name=book_name, author=author) / file_name
             if chapter_path.exists():
                 markdown = chapter_path.read_text(encoding="utf-8")
                 has_content = True
@@ -534,6 +552,8 @@ def _list_shared_library_book_chapters(
             read_chapter_id = encode_chapter_id(VIRTUAL_SOURCE_ID, agg_url)
         else:
             read_chapter_id = ""
+        if txt_record:
+            read_chapter_id = txt_record['readChapterId']
         items.append(
             {
                 "chapterId": str(chapter_index),
@@ -553,6 +573,7 @@ def _list_shared_library_book_chapters(
                 "sourceWordCount": source_word_count,
                 "previewOnly": preview_only,
                 "isVip": is_vip,
+                **({'contentRevision':txt_record['contentRevision']} if txt_record else {}),
                 "manualSupplement": manual_supplement,
                 "manualSourceName": manual_source_name,
                 "file": file_name or None,
@@ -611,6 +632,10 @@ def _load_library_book_chapter_progress(book_id: str, chapter_id: str) -> dict:
             target_entry = entry
             break
 
+    _, _, shared_records = library_books_service._shared_chapter_catalog(book_id, book=book)
+    txt_record = next((r for r in shared_records if r['chapterIndex']==int(chapter_id) and r.get('contentRevision')), None)
+    if txt_record:
+        target_entry = {'index':txt_record['chapterIndex'], 'title':txt_record['title']}
     if target_entry is None:
         return {"bookId": book_id, "chapterId": chapter_id, "found": False}
 
@@ -619,6 +644,8 @@ def _load_library_book_chapter_progress(book_id: str, chapter_id: str) -> dict:
     file_name = str(target_entry.get("file", "") or "").strip()
     chapter_path = storage.shared_book_dir(book_name=book_name, author=author) / file_name if file_name else None
 
+    if txt_record:
+        chapter_path = txt_record['_chapterPath']
     trace: dict[str, Any] | None = None
     markdown = ""
     if chapter_path and chapter_path.exists():
@@ -740,6 +767,7 @@ async def _reprocess_library_book_chapter(book_id: str, chapter_id: str) -> dict
     # 必须在主事件循环 await：asyncio.run 会新建循环，导致绑定在主循环上的
     # PluginScheduler 信号量/浏览器桥接报 "bound to a different event loop"。
     catalog = BookCatalog()
+    _require_no_txt_version(chapter_payload.get('aggregateBookId',''), chapter_payload.get('chapterIndex'))
     result = await processor._process_chapter(catalog, chapter_payload)
     return {"ok": True, "bookId": book_id, "chapterId": chapter_id, "result": result}
 
@@ -2313,6 +2341,7 @@ _READING_ACCESS_SETTING_FIELDS = {
     "publicBaseUrl",
 }
 _SETTINGS_FIELDS = {
+    "experimental",
     "sourcePool",
     "searchScoreFilter",
     "searchConfig",
@@ -2449,17 +2478,25 @@ def get_settings():
         "subscription": _subscription_settings_from_config(cfg),
         "chapterComment": _chapter_comment_settings_from_config(cfg),
         "readingAccess": _reading_access_settings_from_config(cfg),
+        "experimental": {"completedBookTxtImportEnabled": cfg.completed_book_txt_import_enabled},
     }
     return settings
 
 
 @console_route("post", "/settings")
-def update_settings(payload: dict):
+def update_settings(payload: dict, request: Request = None):
     _reject_unknown_fields(payload, _SETTINGS_FIELDS, label="settings")
     active_config = AppConfig.get()
     # ponytail: process-local lock matches the supported single-process deployment.
     with AppConfig._lock:
         cfg = AppConfig(active_config.path)
+        if "experimental" in payload:
+            experimental = payload['experimental']
+            if not isinstance(experimental, dict):
+                raise HTTPException(status_code=422, detail='experimental 必须是对象')
+            _reject_unknown_fields(experimental, {'completedBookTxtImportEnabled'}, label='experimental')
+            if 'completedBookTxtImportEnabled' in experimental:
+                cfg.set('experimental.completedBookTxtImportEnabled', _parse_bool_field(experimental['completedBookTxtImportEnabled'], field='experimental.completedBookTxtImportEnabled'))
         if "searchConfig" in payload:
             if not isinstance(payload["searchConfig"], dict):
                 raise HTTPException(status_code=422, detail="searchConfig 必须是对象")
@@ -2525,10 +2562,14 @@ def update_settings(payload: dict):
                 )
         cfg.save()
         active_config.reload()
+    if request is not None and 'experimental' in payload:
+        actor = auth_service.require_admin(request)
+        audit_service.record(action='settings.txt_import', actor_user_id=actor.user_id, actor_role=actor.role, target_type='settings', target_id='completedBookTxtImportEnabled', summary={'status': 'enabled' if active_config.completed_book_txt_import_enabled else 'disabled'})
     _plugin_scheduler.refresh_config()
     _search_service.scheduler.refresh_config()
     return {
         "saved": True,
+        "experimental": {"completedBookTxtImportEnabled": active_config.completed_book_txt_import_enabled},
         "subscription": _subscription_settings_from_config(active_config),
         "chapterComment": _chapter_comment_settings_from_config(active_config),
         "readingAccess": _reading_access_settings_from_config(active_config),
@@ -2954,6 +2995,7 @@ async def scan_library_book_manual_candidates(request: Request, book_id: str, ch
 
 @console_route("post", "/library-books/{book_id}/chapters/{chapter_id}/manual-candidates/apply")
 async def apply_library_book_manual_candidate(request: Request, book_id: str, chapter_id: str):
+    _require_no_txt_version(book_id)
     auth_service.require_admin(request)
     processor, chapter_payload, error = await _load_library_chapter_context(book_id, chapter_id)
     if error is not None:
@@ -3140,6 +3182,7 @@ def update_library_book_settings(request: Request, book_id: str, payload: dict):
 @console_route("post", "/library-books/{book_id}/rebuild")
 async def rebuild_library_book(request: Request, book_id: str, payload: dict | None = None):
     admin = auth_service.require_admin(request)
+    _require_no_txt_version(book_id)
     import sqlite3
     from app.config import DB_PATH
     from app.storage.db import initialize_database
@@ -3220,6 +3263,7 @@ async def rebuild_library_book(request: Request, book_id: str, payload: dict | N
                 or library_books_service._is_official(str(source.get("sourceId", "") or ""))
             )
         ]
+        _require_no_txt_version(book_id)
         conn.execute("DELETE FROM aggregate_chapter_tasks WHERE aggregate_book_id = ?", (book_id,))
         conn.execute("DELETE FROM aggregate_source_snapshots WHERE aggregate_book_id = ?", (book_id,))
         conn.execute("DELETE FROM aggregate_source_snapshot_runs WHERE aggregate_book_id = ?", (book_id,))

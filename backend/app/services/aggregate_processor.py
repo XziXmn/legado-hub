@@ -869,6 +869,9 @@ class AggregateProcessor:
         """Reapply current regex purification to local snapshots without network access."""
         from app.services.aggregate_alignment import build_source_alignment_json
 
+        with self._conn() as conn:
+            if conn.execute('SELECT 1 FROM txt_chapter_current c JOIN aggregate_chapter_tasks t ON c.chapter_id=t.chapter_id WHERE t.aggregate_book_id=?', (aggregate_book_id,)).fetchone():
+                return {'bookId': aggregate_book_id, 'rebuilt': False, 'error': '请先回退 TXT 导入，再重建正文'}
         payload = self._load_aggregate_payload(aggregate_book_id)
         if not payload:
             return {"bookId": aggregate_book_id, "rebuilt": False, "error": "book_not_found"}
@@ -4666,6 +4669,10 @@ class AggregateProcessor:
         chapter_id = chapter["chapterId"]
         aggregate_book_id = chapter.get("aggregateBookId", "")
 
+        with self._conn() as conn:
+            if conn.execute('SELECT 1 FROM txt_chapter_current WHERE chapter_id=?', (chapter_id,)).fetchone():
+                return {'chapterId': chapter_id, 'success': True, 'skipped': True, 'reason': 'txt_import_protected'}
+
         if stage == "stage2":
             error_code = str(classify_stage2_error(exc))
             retry_class = classify_stage2_retry(error_code)
@@ -4790,6 +4797,9 @@ class AggregateProcessor:
             chapter_index=int(chapter_index or 0),
         )
         with self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if conn.execute('SELECT 1 FROM txt_chapter_current WHERE chapter_id=?', (chapter_id,)).fetchone():
+                raise ValueError('txt_import_protected: 请先回退 TXT 导入')
             conn.execute(
                 """UPDATE aggregate_chapter_tasks
                    SET status = ?, content_length = ?, processed_content = '', last_processed_at = ?,

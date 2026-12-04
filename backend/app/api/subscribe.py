@@ -1079,6 +1079,7 @@ async def get_subscribed_chapter(request: Request, chapter_id: str):
         "chapterId": str(result.get("chapterId", chapter_id) or chapter_id),
         "title": str(result.get("title", "") or ""),
         "content": str(result.get("content", "") or ""),
+        "contentRevision": str(result.get('contentRevision', '') or ''),
         "authRequired": bool(result.get("authRequired", False)),
         "isPaid": bool(result.get("isPaid", False)),
         "isVip": bool(result.get("isVip", False)),

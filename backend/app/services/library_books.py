@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from app.config import DB_PATH, HOST, PORT
+from app.config import DB_PATH, HOST, PORT, txt_import_dir
 from app.services.aggregate_alignment import chapter_name_similarity
 from app.services.aggregate_settings import AggregateSettingsRepository
 from app.services.aggregate_virtual_source import (
@@ -263,7 +263,9 @@ class LibraryBooksService:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return {}
-        return payload if isinstance(payload, dict) else {}
+        payload = payload if isinstance(payload, dict) else {}
+        self._apply_txt_book_state(book, payload)
+        return payload
 
     def source_map_refresh_state(self, aggregate_book_id: str) -> dict[str, Any]:
         """Return the persisted source-map refresh state for one shared book."""
@@ -444,12 +446,13 @@ class LibraryBooksService:
                     "previewOnly": bool(row[5]),
                     "processedAt": str(row[6] or ""),
                     "volumeName": str(row[7] or "").strip(),
+                    "title": str(row[8] or ""),
                 }
                 for row in conn.execute(
                     """
                     SELECT chapter_id, source_chapter_id, chapter_index,
                            content_length, source_word_count, preview_only,
-                           last_processed_at, volume_name
+                           last_processed_at, volume_name, title
                     FROM aggregate_chapter_tasks
                     WHERE aggregate_book_id = ?
                     """,
@@ -457,6 +460,14 @@ class LibraryBooksService:
                 ).fetchall()
             }
 
+            txt_versions = {int(r[0]): {'jobId': r[1], 'versionId': r[2], 'length': r[3]}
+                for r in conn.execute('SELECT t.chapter_index,v.job_id,v.version_id,v.length FROM txt_chapter_current c JOIN txt_chapter_versions v ON c.version_id=v.version_id JOIN aggregate_chapter_tasks t ON c.chapter_id=t.chapter_id WHERE t.aggregate_book_id=?', (aggregate_book_id,))}
+
+        existing_indices = {int(e.get('index',0)) for e in chapter_entries if isinstance(e,dict)}
+        chapter_entries = list(chapter_entries)
+        for index in txt_versions.keys() - existing_indices:
+            chapter_entries.append({'index':index, 'title':db_chapters[index]['title']})
+        chapter_entries.sort(key=lambda e: int(e.get('index',0)) if isinstance(e,dict) else 0)
         records: list[dict[str, Any]] = []
         for entry in chapter_entries:
             if not isinstance(entry, dict):
@@ -515,6 +526,13 @@ class LibraryBooksService:
                     "_hasDbProjection": bool(db_chapter),
                 }
             )
+        for record in records:
+            version = txt_versions.get(record['chapterIndex'])
+            if version:
+                path = txt_import_dir(self.db_path) / version['jobId'] / (version['versionId']+'.md')
+                record.update(_chapterPath=path, hasContent=path.is_file(), status='supplemented',
+                              previewOnly=False, contentLength=version['length'], contentRevision=version['versionId'],
+                              manualSupplement=True, manualSourceName='用户上传 TXT')
         return book, book_dir, records
 
     def _hydrate_shared_chapter_record(
@@ -1121,6 +1139,21 @@ class LibraryBooksService:
         book = self._book_lookup_row(aggregate_book_id)
         return {"created": True, "book": book, "payload": payload}
 
+    def _apply_txt_book_state(self, book: dict, payload: dict) -> None:
+        """Project TXT versions over shared-file truth, retaining baseline metadata."""
+        with self._conn() as conn:
+            versions = conn.execute('SELECT t.chapter_index,t.title FROM txt_chapter_current c JOIN aggregate_chapter_tasks t ON c.chapter_id=t.chapter_id WHERE t.aggregate_book_id=?', (book.get('aggregateBookId',''),)).fetchall()
+        if not versions:
+            return
+        index_path = self.shared_book_storage.chapter_index_path(book_name=book.get('name',''), author=book.get('author',''))
+        baseline = self.shared_book_storage._read_json(index_path) or {}
+        entries = {int(e.get('index',0)): dict(e) for e in baseline.get('chapters',[]) if isinstance(e,dict)}
+        for index, title in versions:
+            entries[index] = {**entries.get(index,{}), 'index':index, 'title':title, 'status':'supplemented', 'previewOnly':False}
+        payload['bookState'] = self.shared_book_storage.rebuild_book_state_from_files(
+            chapter_index_payload={'chapters':list(entries.values())}, existing_state=payload.get('bookState'))
+        payload['bookState']['searchVisibilityStatus'] = book.get('searchVisibilityStatus', '')
+
     def _attach_book_state_summary(self, item: dict[str, Any]) -> None:
         """Hydrate item with shared bookState counts from filesystem metadata."""
         name = str(item.get("name", "") or "").strip()
@@ -1136,6 +1169,7 @@ class LibraryBooksService:
             return
         if not isinstance(payload, dict):
             return
+        self._apply_txt_book_state(item, payload)
         item["bookState"] = self.build_book_state_summary(payload)
 
     def list_books(self, *, added_by_user_id: str | None = None, keyword: str = "", include_hidden: bool = True) -> list[dict[str, Any]]:
@@ -1848,6 +1882,8 @@ class LibraryBooksService:
             "chapterId": chapter_id,
             "title": target.get("title", ""),
             "content": body,
+            "contentRevision": target.get('contentRevision', ''),
+            "txtReviews": self.txt_version_reviews(target.get('contentRevision', '')),
             "authRequired": preview_only,
             "isVip": is_vip,
             "isPaid": is_vip,
@@ -1860,6 +1896,25 @@ class LibraryBooksService:
             },
             "debug": {"aggregate": True, "published": True},
         }
+
+    def txt_version_reviews(self, version_id: str) -> dict | None:
+        if not version_id:
+            return None
+        with self._conn() as conn:
+            row = conn.execute('SELECT reviews_json FROM txt_chapter_versions WHERE version_id=?', (version_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def chapter_content_revision(self, chapter_id: str) -> str:
+        try:
+            source, url = decode_chapter_id(chapter_id)
+            if source != VIRTUAL_SOURCE_ID:
+                return ''
+            payload = unpack_aggregate_chapter_url(url)
+        except Exception:
+            return ''
+        with self._conn() as conn:
+            row = conn.execute('SELECT c.version_id FROM txt_chapter_current c JOIN aggregate_chapter_tasks t ON c.chapter_id=t.chapter_id WHERE t.aggregate_book_id=? AND t.chapter_index=?', (payload.get('aggregateBookId'),payload.get('index'))).fetchone()
+        return row[0] if row else ''
 
     def legado_chapter(self, chapter_id: str) -> dict[str, Any] | None:
         """Read one published chapter for the Reading/Legado data plane."""
