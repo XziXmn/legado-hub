@@ -15,5 +15,5 @@ pycryptodome>=3.20.0
 curl_cffi>=0.15.0
 ddgs>=9.0.0
 opencc-python-reimplemented>=0.1.7
-playwright>=1.44.0
+playwright>=1.44.0,<1.66
 requests>=2.31.0

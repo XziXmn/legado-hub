@@ -23,11 +23,15 @@ ARG APP_UID=1000
 ARG APP_GID=1000
 
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN python -m pip install --no-cache-dir -r /app/backend/requirements.txt \
-    && python -m playwright install --with-deps chromium \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends gosu \
+# libatomic1 must be installed before playwright: the bundled node driver of
+# playwright >= 1.64 depends on libatomic.so.1, while `playwright install
+# --with-deps` needs that driver to run before it can install system deps.
+# python:3.12-slim-bookworm does not ship libatomic1.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 gosu \
     && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir -r /app/backend/requirements.txt \
+    && python -m playwright install --with-deps chromium \
     && groupadd --gid ${APP_GID} legadohub \
     && useradd --uid ${APP_UID} --gid ${APP_GID} --create-home legadohub \
     && chmod -R a+rX /ms-playwright
