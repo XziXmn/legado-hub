@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from fastapi import APIRouter, HTTPException, Request
+from starlette.requests import ClientDisconnect
 from app.services.user_auth import auth_service
 from app.services.txt_import_service import TxtImportService, TxtImportError
 from app.services.txt_book_parser import MAX_FILE_BYTES
 
 router = APIRouter(prefix='/api/subscribe/books/{book_id}/txt-imports')
+MAX_CHUNK_BYTES = 256 * 1024
 
 
 def service() -> TxtImportService:
@@ -90,6 +92,49 @@ async def upload(request: Request, book_id: str, filename: str = '', encoding: s
             state = conn.execute('SELECT status FROM txt_import_jobs WHERE job_id=?',(job_id,)).fetchone()
         if state and state[0] in {'failed','cancelled','reused'}:
             svc.asset(job_id,'book.txt').unlink(missing_ok=True)
+
+
+@router.put('/{job_id}/upload')
+def start_upload(request: Request, book_id: str, job_id: str, size: int, filename: str = '', encoding: str = ''):
+    user, svc, _ = access(request, book_id, uploading=True)
+    if not filename.lower().endswith('.txt') or len(filename) > 255:
+        raise HTTPException(422, '请选择整本书的 TXT 文件')
+    try:
+        return svc.start_chunked_upload(book_id, job_id, user, size, encoding)
+    except TxtImportError as exc:
+        raise error(exc) from exc
+
+
+@router.put('/{job_id}/upload/chunk')
+async def upload_chunk(request: Request, book_id: str, job_id: str, offset: int):
+    user, svc, _ = await asyncio.to_thread(access, request, book_id, uploading=True)
+    if request.headers.get('content-type', '').split(';')[0] != 'application/octet-stream':
+        raise HTTPException(415, '请上传原始 TXT 分片')
+    data = bytearray()
+    try:
+        async with asyncio.timeout(45):
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > MAX_CHUNK_BYTES:
+                    raise HTTPException(413, '上传分片超过 256 KiB')
+                data.extend(chunk)
+    except TimeoutError as exc:
+        raise HTTPException(408, '分片上传超时') from exc
+    except ClientDisconnect as exc:
+        raise HTTPException(408, '分片上传中断') from exc
+    try:
+        return await asyncio.to_thread(svc.append_upload_chunk, book_id, job_id, user, offset, data)
+    except TxtImportError as exc:
+        raise error(exc) from exc
+
+
+@router.post('/{job_id}/upload/finish')
+def finish_upload(request: Request, book_id: str, job_id: str):
+    user, svc, _ = access(request, book_id, uploading=True)
+    try:
+        selected_job = svc.finish_chunked_upload(book_id, job_id, user)
+        return svc.job(book_id, selected_job, user)
+    except TxtImportError as exc:
+        raise error(exc) from exc
 
 
 @router.get('/{job_id}')

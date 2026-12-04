@@ -5,7 +5,7 @@ import { beforeEach, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import { TxtImportCard } from "./TxtImportCard"
 
-vi.mock("@/lib/api", () => ({ apiErrorMessage: (e: Error) => e?.message, api: { txtImports: { eligibility: vi.fn(), job: vi.fn(), upload: vi.fn(), action: vi.fn() } } }))
+vi.mock("@/lib/api", () => ({ apiErrorMessage: (e: Error) => e?.message, newTxtUploadId: () => "test-upload", api: { txtImports: { eligibility: vi.fn(), job: vi.fn(), upload: vi.fn(), action: vi.fn() } } }))
 function mount() { return render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><TxtImportCard bookId="book" /></QueryClientProvider>) }
 beforeEach(() => { vi.resetAllMocks() })
 it("开关关闭时隐藏上传入口", async () => {
@@ -33,5 +33,5 @@ it("必须选择整本文件并确认共享影响后才能上传", async () => {
   expect(start).toBeDisabled()
   await user.click(screen.getByRole("checkbox"))
   await user.click(start)
-  await waitFor(() => expect(api.txtImports.upload).toHaveBeenCalledWith("book",file,""))
+  await waitFor(() => expect(api.txtImports.upload).toHaveBeenCalledWith("book",file,"","test-upload",expect.any(Function)))
 })

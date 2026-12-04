@@ -51,3 +51,32 @@ describe("apiErrorMessage", () => {
     expect(apiErrorMessage({}, "自定义失败文案")).toBe("自定义失败文案")
   })
 })
+
+it("retries a timed-out TXT chunk at the same offset and uses the confirmed server position", async () => {
+  vi.useFakeTimers()
+  const file = new File([new Uint8Array(600_000)], "book.txt")
+  const progress = vi.fn()
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(Response.json({ receivedBytes: 100_000 }))
+    .mockResolvedValueOnce(new Response("Gateway timeout", { status: 524 }))
+    .mockResolvedValueOnce(Response.json({ receivedBytes: 362_144 }))
+    .mockResolvedValueOnce(Response.json({ receivedBytes: 493_216 }))
+    .mockResolvedValueOnce(Response.json({ receivedBytes: 600_000 }))
+    .mockResolvedValueOnce(Response.json({ jobId: "finished", status: "queued" }))
+  vi.stubGlobal("fetch", fetchMock)
+  try {
+    const result = api.txtImports.upload("book", file, "", "test-id", progress)
+    const check = expect(result).resolves.toMatchObject({ jobId: "finished" })
+    await vi.runAllTimersAsync()
+    await check
+    expect(fetchMock.mock.calls[1][0]).toContain("/chunk?offset=100000")
+    expect(fetchMock.mock.calls[1][1].body.size).toBe(262_144)
+    expect(fetchMock.mock.calls[2][0]).toContain("/chunk?offset=100000")
+    expect(fetchMock.mock.calls[2][1].body.size).toBe(131_072)
+    expect(fetchMock.mock.calls[3][0]).toContain("/chunk?offset=362144")
+    expect(progress.mock.calls.flat()).toEqual([100_000, 362_144, 493_216, 600_000])
+  } finally {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})

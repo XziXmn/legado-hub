@@ -22,7 +22,7 @@ from app.services.aggregate_reviews import align_hot_paragraph_reviews, normaliz
 from app.services.audit import AuditService
 from app.services.shared_book_lock import SharedBookLockService
 from app.services.shared_book_storage import SharedBookStorage
-from app.services.txt_book_parser import parse_txt, match_toc, toc_revision
+from app.services.txt_book_parser import MAX_FILE_BYTES, parse_txt, match_toc, toc_revision
 
 logger = logging.getLogger(__name__)
 ACTIVE = ('receiving', 'queued', 'parsing', 'matching', 'publishing', 'waiting', 'rolling_back')
@@ -55,7 +55,7 @@ class TxtImportService:
             conn.close()
 
     def asset(self, job_id: str, name: str) -> Path:
-        # Only server-generated IDs and fixed names reach the filesystem.
+        # Upload IDs are restricted to lowercase hex and names are supplied by the server.
         if len(job_id) != 32 or any(c not in '0123456789abcdef' for c in job_id):
             raise TxtImportError('任务不存在', 404)
         return self.root / job_id / name
@@ -96,11 +96,12 @@ class TxtImportService:
         """Keep every referenced version; reclaim terminal uploads and orphan files."""
         if not self.root.exists():
             return
+        folders = list(self.root.iterdir())
         with self.conn() as conn:
             active_jobs = {r[0] for r in conn.execute("SELECT job_id FROM txt_import_jobs WHERE status IN ('receiving','queued','parsing','matching','publishing','waiting','rolling_back')")}
             versions = {(r[0], r[1]+'.md') for r in conn.execute('SELECT job_id,version_id FROM txt_chapter_versions')}
         root = self.root.resolve()
-        for folder in root.iterdir():
+        for folder in folders:
             if folder.is_symlink() or not folder.is_dir() or folder.name in active_jobs:
                 continue
             for path in folder.iterdir():
@@ -109,7 +110,7 @@ class TxtImportService:
                 if path.name in {'book.txt', 'upload.tmp'} or (path.suffix == '.md' and (folder.name,path.name) not in versions):
                     path.unlink(missing_ok=True)
 
-    def reserve(self, book_id: str, user, encoding: str = '') -> str:
+    def reserve(self, book_id: str, user, encoding: str = '', *, upload_id: str = '', upload_size: int = 0) -> str:
         with self.conn() as conn:
             if not conn.execute('SELECT 1 FROM user_book_subscriptions WHERE user_id=? AND aggregate_book_id=?', (user.user_id, book_id)).fetchone():
                 raise TxtImportError('请先订阅本书', 403)
@@ -119,7 +120,7 @@ class TxtImportService:
         eligibility = self.eligibility(book_id)
         if not eligibility['canUpload']:
             raise TxtImportError(eligibility['reasonMessage'])
-        job_id = uuid.uuid4().hex
+        job_id = upload_id or uuid.uuid4().hex
         try:
             with self.conn() as conn:
                 conn.execute('BEGIN IMMEDIATE')
@@ -133,8 +134,9 @@ class TxtImportService:
                 current_generation = conn.execute('SELECT generation FROM txt_toc_generations WHERE aggregate_book_id=?', (book_id,)).fetchone()
                 # Recompute the TOC inside the reservation transaction so generation and digest agree.
                 rows = [dict(r) for r in conn.execute('SELECT * FROM aggregate_chapter_tasks WHERE aggregate_book_id=? ORDER BY chapter_index', (book_id,))]
-                conn.execute('INSERT INTO txt_import_jobs(job_id,aggregate_book_id,user_id,actor_role,toc_revision,toc_generation,encoding) VALUES (?,?,?,?,?,?,?)',
-                             (job_id, book_id, user.user_id, user.role, toc_revision(rows), current_generation[0] if current_generation else 0, encoding))
+                report = json.dumps({'uploadSize': upload_size}) if upload_id else '{}'
+                conn.execute('INSERT INTO txt_import_jobs(job_id,aggregate_book_id,user_id,actor_role,toc_revision,toc_generation,encoding,report_json) VALUES (?,?,?,?,?,?,?,?)',
+                             (job_id, book_id, user.user_id, user.role, toc_revision(rows), current_generation[0] if current_generation else 0, encoding, report))
                 self.audit(conn, user.user_id, user.role, job_id, 'txt_import.create')
         except sqlite3.IntegrityError as exc:
             raise TxtImportError('本书已有导入任务正在处理') from exc
@@ -144,7 +146,12 @@ class TxtImportService:
         job, _, _ = self.check_job(job_id)
         with self.conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            previous = conn.execute("""SELECT j.job_id FROM txt_import_jobs j
+            self.check_job(job_id)
+            return self._queue_upload(conn, job, file_hash)
+
+    def _queue_upload(self, conn, job, file_hash):
+        job_id = job['job_id']
+        previous = conn.execute("""SELECT j.job_id FROM txt_import_jobs j
                 WHERE j.aggregate_book_id=? AND j.user_id=? AND j.file_hash=?
                   AND j.toc_generation=? AND j.status='completed' AND (?='' OR j.encoding=?)
                   AND EXISTS(SELECT 1 FROM txt_import_chapters i WHERE i.job_id=j.job_id AND i.status='applied')
@@ -152,12 +159,115 @@ class TxtImportService:
                     WHERE i.job_id=j.job_id AND i.status='applied' AND (c.version_id IS NULL OR c.version_id!=i.version_id))
                 ORDER BY j.rowid DESC LIMIT 1""",
                 (job['aggregate_book_id'],job['user_id'],file_hash,job['toc_generation'],job['encoding'],job['encoding'])).fetchone()
-            if previous:
-                conn.execute("UPDATE txt_import_jobs SET status='reused',error='相同文件已应用，已复用之前的结果',file_hash=? WHERE job_id=?",(file_hash,job_id))
-                self.audit(conn,job['user_id'],job['actor_role'],job_id,'txt_import.reuse')
-                return previous[0]
-            conn.execute("UPDATE txt_import_jobs SET status='queued',file_hash=?,updated_at=datetime('now') WHERE job_id=?", (file_hash,job_id))
+        if previous:
+            conn.execute("""UPDATE txt_import_jobs SET status='reused',
+                error='相同文件已应用，已复用之前的结果',file_hash=?,
+                report_json=json_set(report_json,'$.reusedJobId',?) WHERE job_id=?""", (file_hash,previous[0],job_id))
+            self.audit(conn,job['user_id'],job['actor_role'],job_id,'txt_import.reuse')
+            return previous[0]
+        conn.execute("UPDATE txt_import_jobs SET status='queued',file_hash=?,updated_at=datetime('now') WHERE job_id=?", (file_hash,job_id))
         return job_id
+
+    def _chunked_job(self, conn, book_id, job_id, user):
+        row = conn.execute('SELECT * FROM txt_import_jobs WHERE job_id=? AND aggregate_book_id=? AND user_id=?',
+                           (job_id, book_id, user.user_id)).fetchone()
+        if not row:
+            raise TxtImportError('上传任务不存在', 404)
+        return row
+
+    def _upload_progress(self, job):
+        if job['status'] != 'receiving':
+            raise TxtImportError(job['error'] or '上传已停止，请重新上传')
+        self.check_job(job['job_id'])
+        path = self.asset(job['job_id'], 'upload.tmp')
+        if not path.exists():
+            # Recover if the process stopped between renaming the file and committing the job.
+            path = self.asset(job['job_id'], 'book.txt')
+        return {'jobId': job['job_id'], 'receivedBytes': path.stat().st_size if path.exists() else 0}
+
+    def start_chunked_upload(self, book_id, job_id, user, size, encoding):
+        self.asset(job_id, 'upload.tmp')  # Validate the browser-generated upload ID.
+        if not 0 < size <= MAX_FILE_BYTES:
+            raise TxtImportError('请选择不超过 100 MiB 的非空 TXT 文件', 413)
+        failure = None
+        try:
+            self.reserve(book_id, user, encoding, upload_id=job_id, upload_size=size)
+        except TxtImportError as exc:
+            failure = exc
+        # A retried start should recover the original job after a lost response.
+        with self.conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                job = self._chunked_job(conn, book_id, job_id, user)
+            except TxtImportError:
+                if failure is not None:
+                    raise failure from None
+                raise
+            if job['file_hash']:
+                return {'jobId': job_id, 'finished': True}
+            if job['encoding'] != encoding or json.loads(job['report_json']).get('uploadSize') != size:
+                raise TxtImportError('续传文件或编码不一致')
+            return self._upload_progress(job)
+
+    def append_upload_chunk(self, book_id, job_id, user, offset, data):
+        with self.conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            job = self._chunked_job(conn, book_id, job_id, user)
+            size = json.loads(job['report_json']).get('uploadSize', 0)
+            if not size or offset < 0 or offset + len(data) > size or not data:
+                raise TxtImportError('上传分片超出文件范围', 422)
+            progress = self._upload_progress(job)
+            received = progress['receivedBytes']
+            if offset > received or offset < received < offset + len(data):
+                raise TxtImportError('上传位置已变化，请从服务器确认的位置继续')
+            path = self.asset(job_id, 'upload.tmp')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if offset < received:
+                if not path.exists():
+                    path = self.asset(job_id, 'book.txt')
+                with path.open('rb') as handle:
+                    handle.seek(offset)
+                    if handle.read(len(data)) != data:
+                        raise TxtImportError('重试分片与已收到的内容不一致')
+            else:
+                try:
+                    with path.open('ab') as handle:
+                        handle.write(data)
+                except OSError:
+                    if path.exists():
+                        with path.open('r+b') as handle:
+                            handle.truncate(received)
+                    raise
+                received += len(data)
+            conn.execute("UPDATE txt_import_jobs SET updated_at=datetime('now') WHERE job_id=?", (job_id,))
+            return {'receivedBytes': received}
+
+    def finish_chunked_upload(self, book_id, job_id, user):
+        with self.conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            job = self._chunked_job(conn, book_id, job_id, user)
+            report = json.loads(job['report_json'])
+            if job['file_hash']:
+                return report.get('reusedJobId', job_id)
+            size = report.get('uploadSize', 0)
+            if not size or self._upload_progress(job)['receivedBytes'] != size:
+                raise TxtImportError('TXT 尚未上传完整')
+            temporary = self.asset(job_id, 'upload.tmp')
+            complete = self.asset(job_id, 'book.txt')
+            source = temporary if temporary.exists() else complete
+            with source.open('rb') as handle:
+                digest = hashlib.file_digest(handle, 'sha256').hexdigest()
+            if source == temporary:
+                temporary.replace(complete)
+            try:
+                selected_job = self._queue_upload(conn, job, digest)
+                conn.commit()
+            except BaseException:
+                complete.replace(temporary)
+                raise
+        if selected_job != job_id:
+            complete.unlink(missing_ok=True)
+        return selected_job
 
     def audit(self, conn, user_id, role, job_id, action, **summary):
         AuditService(self.db_path).record(conn=conn, action=action, actor_user_id=user_id,
@@ -199,7 +309,10 @@ class TxtImportService:
             if action == 'cancel':
                 if row['status'] not in ACTIVE or row['status'] == 'rolling_back':
                     raise TxtImportError('当前任务无法取消')
-                conn.execute('UPDATE txt_import_jobs SET cancel_requested=1 WHERE job_id=?', (job_id,))
+                if row['status'] == 'receiving' and json.loads(row['report_json']).get('uploadSize'):
+                    conn.execute("UPDATE txt_import_jobs SET cancel_requested=1,status='cancelled',error='上传已取消' WHERE job_id=?", (job_id,))
+                else:
+                    conn.execute('UPDATE txt_import_jobs SET cancel_requested=1 WHERE job_id=?', (job_id,))
             elif action == 'rollback':
                 if not conn.execute("SELECT 1 FROM txt_import_chapters WHERE job_id=? AND status='applied'", (job_id,)).fetchone():
                     raise TxtImportError('没有可以回退的章节')
@@ -465,12 +578,14 @@ class TxtImportService:
         return True
 
     async def run_forever(self, stop_event):
-        # A receiving request cannot survive restart; leave other checkpoints resumable.
+        # Legacy single requests cannot survive restart. Chunked uploads keep their offset.
         with self.conn() as conn:
-            conn.execute("UPDATE txt_import_jobs SET status='failed',error='上传被中断，请重新上传' WHERE status='receiving'")
+            conn.execute("""UPDATE txt_import_jobs SET status='failed',error='上传被中断，请重新上传'
+                WHERE status='receiving' AND json_extract(report_json,'$.uploadSize') IS NULL""")
         while not stop_event.is_set():
             try:
-                if await self.run_once():
+                expired = await asyncio.to_thread(self.expire_uploads)
+                if (await self.run_once()) or expired:
                     await asyncio.to_thread(self.cleanup_unused_files)
             except Exception:
                 logger.exception('TXT worker iteration failed')
@@ -478,3 +593,11 @@ class TxtImportService:
                 await asyncio.wait_for(stop_event.wait(),timeout=2)
             except asyncio.TimeoutError:
                 pass
+
+    def expire_uploads(self):
+        with self.conn() as conn:
+            expired = "status='receiving' AND updated_at<=datetime('now','-30 minutes')"
+            if not conn.execute(f'SELECT 1 FROM txt_import_jobs WHERE {expired} LIMIT 1').fetchone():
+                return 0
+            return conn.execute(f"""UPDATE txt_import_jobs SET status='failed',error='上传已过期，请重新上传',
+                updated_at=datetime('now') WHERE {expired}""").rowcount

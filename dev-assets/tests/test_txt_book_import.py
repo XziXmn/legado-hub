@@ -192,6 +192,53 @@ def test_upload_api_permissions_and_limits(env,monkeypatch):
     assert client.get(base+'/eligibility').status_code==404
     assert client.post(base+'?filename=book.txt',content=b'txt',headers={'content-type':'text/plain'}).status_code==403
 
+def test_chunked_upload_resumes_and_retries_without_duplicating_bytes(env, monkeypatch):
+    from app.api import txt_imports
+
+    monkeypatch.setattr(txt_imports, 'service', lambda: env.svc)
+    monkeypatch.setattr(txt_imports.auth_service, 'require_user', lambda _: env.users[0])
+    app = FastAPI()
+    app.include_router(txt_imports.router)
+    client = TestClient(app)
+    job_id = 'e' * 32
+    base = f'/api/subscribe/books/{BOOK}/txt-imports/{job_id}/upload'
+    raw = '\n\n'.join(f'{title}\n{body}' for title, body in zip(TITLES, BODIES)).encode()
+    params = {'filename': 'book.txt', 'size': len(raw)}
+    headers = {'content-type': 'application/octet-stream'}
+
+    assert client.put(base, params=params).json()['receivedBytes'] == 0
+    assert client.put(base + '/chunk?offset=0', content=b'x' * (256 * 1024 + 1), headers=headers).status_code == 413
+    assert client.put(base + '/chunk?offset=16', content=raw[16:], headers=headers).status_code == 409
+    assert client.post(base + '/finish').status_code == 409
+    assert client.put(base + '/chunk?offset=0', content=raw[:64], headers=headers).json() == {'receivedBytes': 64}
+    assert client.put(base + '/chunk?offset=0', content=raw[:32], headers=headers).json() == {'receivedBytes': 64}
+    assert client.put(base + '/chunk?offset=0', content=b'x' * 32, headers=headers).status_code == 409
+    assert client.put(base, params=params).json()['receivedBytes'] == 64
+    monkeypatch.setattr(txt_imports.auth_service, 'require_user', lambda _: env.users[1])
+    assert client.put(base + '/chunk?offset=64', content=raw[64:], headers=headers).status_code == 404
+    assert client.post(base + '/finish').status_code == 404
+    monkeypatch.setattr(txt_imports.auth_service, 'require_user', lambda _: env.users[0])
+    assert client.put(base + '/chunk?offset=64', content=raw[64:], headers=headers).json() == {'receivedBytes': len(raw)}
+    assert client.post(base + '/finish').json()['status'] == 'queued'
+    assert client.post(base + '/finish').json()['jobId'] == job_id
+    assert client.put(base, params=params).json()['finished'] is True
+    assert env.svc.asset(job_id, 'book.txt').read_bytes() == raw
+
+def test_chunked_upload_releases_book_on_cancel_or_expiry(env):
+    first, second = 'a' * 32, 'b' * 32
+    user = env.users[0]
+    env.svc.start_chunked_upload(BOOK, first, user, 100, '')
+    env.svc.request_action(BOOK, first, user, 'cancel')
+    assert env.svc.eligibility(BOOK)['canUpload']
+    env.svc.start_chunked_upload(BOOK, second, user, 100, '')
+    env.svc.append_upload_chunk(BOOK, second, user, 0, b'data')
+    with env.svc.conn() as conn:
+        conn.execute("UPDATE txt_import_jobs SET updated_at=datetime('now','-31 minutes') WHERE job_id=?", (second,))
+    assert env.svc.expire_uploads() == 1
+    env.svc.cleanup_unused_files()
+    assert not env.svc.asset(second, 'upload.tmp').exists()
+    assert env.svc.eligibility(BOOK)['canUpload']
+
 @pytest.mark.asyncio
 async def test_hot_refresh_and_click_use_existing_host_hot_path(env,monkeypatch):
     job_id=enqueue(env); await env.svc.run_once(env.catalog)

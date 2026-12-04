@@ -274,11 +274,63 @@ export interface TxtImportJob {
   chapters?: { chapterIndex: number; title: string; status: string; reason: string; detail: { reviewState?: string; hotAnchors?: number; matchedAnchors?: number } }[]
 }
 
+const TXT_UPLOAD_CHUNK_BYTES = 256 * 1024
+const TXT_UPLOAD_MIN_CHUNK_BYTES = 16 * 1024
+
+export function newTxtUploadId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+async function retryTxtUpload<T>(request: (signal: AbortSignal) => Promise<T>, onRetry?: () => void): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 50_000)
+    try {
+      return await request(controller.signal)
+    } catch (error) {
+      const retryable = controller.signal.aborted || error instanceof TypeError ||
+        (error instanceof ApiError && (error.status === 408 || error.status >= 500))
+      if (!retryable) throw error
+      if (attempt === 4) throw new Error('网络连接不稳定。请保留当前页面，恢复连接后点击继续上传。', { cause: error })
+    } finally {
+      clearTimeout(timeout)
+    }
+    onRetry?.()
+    await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt))
+  }
+}
+
+async function uploadTxt(bookId: string, file: File, encoding: string, uploadId: string, onProgress: (bytes: number) => void): Promise<TxtImportJob> {
+  const path = `/subscribe/books/${encodeURIComponent(bookId)}/txt-imports/${uploadId}/upload`
+  const metadata = new URLSearchParams({ filename: file.name, size: String(file.size), encoding })
+  const session: { receivedBytes?: number; finished?: boolean } = await retryTxtUpload(
+    (signal) => fetchApiJson(`${path}?${metadata}`, { method: 'PUT', signal }),
+  )
+  let offset = session.finished ? file.size : session.receivedBytes ?? 0
+  let chunkBytes = TXT_UPLOAD_CHUNK_BYTES
+  onProgress(offset)
+  while (offset < file.size) {
+    const chunk: { receivedBytes: number } = await retryTxtUpload(
+      (signal) => fetchApiJson(`${path}/chunk?offset=${offset}`, {
+        method: 'PUT', signal, headers: { 'Content-Type': 'application/octet-stream' },
+        body: file.slice(offset, offset + chunkBytes),
+      }),
+      () => { chunkBytes = Math.max(TXT_UPLOAD_MIN_CHUNK_BYTES, chunkBytes / 2) },
+    )
+    if (!Number.isInteger(chunk.receivedBytes) || chunk.receivedBytes <= offset || chunk.receivedBytes > file.size) {
+      throw new Error('服务器返回了无效的上传进度')
+    }
+    offset = chunk.receivedBytes
+    onProgress(offset)
+  }
+  return retryTxtUpload((signal) => fetchApiJson(`${path}/finish`, { method: 'POST', signal }))
+}
+
 export const api = {
   txtImports: {
     eligibility: (bookId: string): Promise<TxtImportEligibility> => fetchApiJson(`/subscribe/books/${encodeURIComponent(bookId)}/txt-imports/eligibility`),
     job: (bookId: string, jobId: string): Promise<TxtImportJob> => fetchApiJson(`/subscribe/books/${encodeURIComponent(bookId)}/txt-imports/${jobId}`),
-    upload: (bookId: string, file: File, encoding: string): Promise<TxtImportJob> => fetchApiJson(`/subscribe/books/${encodeURIComponent(bookId)}/txt-imports?${new URLSearchParams({filename:file.name, encoding})}`, {method: 'POST', headers: {'Content-Type':'text/plain'}, body:file}),
+    upload: uploadTxt,
     action: (bookId: string, jobId: string, action: 'cancel' | 'rollback') => fetchApiJson(`/subscribe/books/${encodeURIComponent(bookId)}/txt-imports/${jobId}/${action}`, {method:'POST'}),
   },
   status: (): Promise<any> => fetchJson("/status"),
