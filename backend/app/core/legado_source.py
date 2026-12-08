@@ -27,9 +27,9 @@ from app.core.public_security import (
 #   now (ms). Keep _READER_RULE_VERSION unchanged so the name does not churn.
 # - FORMAL app release (git tag vX.Y.Z): bump BOTH — version (shown in name /
 #   comment / jsLib) and RELEASED_AT_MS.
-_READER_RULE_VERSION = "0.0.36"
+_READER_RULE_VERSION = "0.0.37"
 # Last beta marker: preserve Max's direct chapter request fallback (ms).
-_READER_RULE_RELEASED_AT_MS = 1793323799195
+_READER_RULE_RELEASED_AT_MS = 1796718356553
 
 # Dual source identity: public vs LAN imports coexist in Reading.
 _PUBLIC_BOOK_SOURCE_URL = "LegadoHub"

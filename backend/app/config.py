@@ -19,7 +19,7 @@ COOKIE_DIR = CONFIG_DIR / "cookies"
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 
 APP_NAME = "LegadoHub"
-APP_VERSION = "0.4.6"
+APP_VERSION = "0.4.7"
 APP_PHASE = "plugin-runtime-stage-3"
 
 # Used whenever the operator leaves ``search.defaultUserAgent`` blank. A site
