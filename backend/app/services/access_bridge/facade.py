@@ -192,6 +192,29 @@ class _HttpAccessBridge:
         self._ctx.trace("access_http_bytes", url=url, message=f"{method} {len(bs)} bytes")
         return bs
 
+    async def fetch_many(
+        self,
+        urls: list[str],
+        *,
+        limit: int | None = None,
+        headers: dict | None = None,
+        timeout: float | None = None,
+        impersonate: str | None = None,
+        proxy: bool = True,
+    ) -> list[str]:
+        """Fetch pages concurrently and return their text in input order."""
+        if not urls:
+            return []
+        sem = asyncio.Semaphore(max(1, int(limit) if limit is not None else 6))
+
+        async def fetch_one(url: str) -> str:
+            async with sem:
+                return await self.fetch_text(
+                    url, headers=headers, timeout=timeout, impersonate=impersonate, proxy=proxy,
+                )
+
+        return await asyncio.gather(*(fetch_one(url) for url in urls))
+
 
 class _StealthAccessBridge:
     """HTTP with browser-like headers and TLS impersonation."""

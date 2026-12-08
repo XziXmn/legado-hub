@@ -2,9 +2,9 @@ contractVersion: "1.0"
 id: 69shuba_tw
 name: 69書吧繁體
 author: Yunwei
-version: 0.1.2
+version: 0.1.3
 type: source
-enabled: true
+enabled: false
 language: zh-TW
 domains:
   - 69shuba.tw

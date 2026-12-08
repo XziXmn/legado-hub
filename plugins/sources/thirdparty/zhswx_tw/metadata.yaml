@@ -2,10 +2,10 @@ contractVersion: "1.0"
 id: zhswx_tw
 name: 宙斯小说网
 author: Yunwei
-version: 0.1.2
-priority: 40
+version: 0.1.3
 type: source
 domains:
+  - zhswx.com
   - tw.zhswx.com
 baseUrls:
   - https://tw.zhswx.com
@@ -16,33 +16,20 @@ capabilities:
   - chapter
 enabled: true
 rateLimit:
-  perHostConcurrency: 6
-  minIntervalMs: 700
+  perHostConcurrency: 3
+  minIntervalMs: 800
+proxy:
+  mode: auto
+  required: false
+browser:
+  mode: none
+  reason: ""
 auth:
   mode: none
   cookieDomains: []
 content:
   access: free
-proxy:
-  mode: always
-  required: true
-browser:
-  mode: required
-  reason: fingerprint_gated_html
-accessStrategy:
-  search: headless_browser
-  detail: headless_browser
-  toc: headless_browser
-  chapter: headless_browser
 tags:
   - html
+  - traditional
   - no-login
-  - traditional-chinese
-  - cloudflare
-  - proxy
-  - browser
-sourceSeed:
-  type: live
-  upstreamId: zhswx_tw
-  upstreamFile: ""
-  upstreamCommit: ""

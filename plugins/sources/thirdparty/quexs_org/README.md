@@ -44,3 +44,7 @@
 - 每章要多打 3-4 次请求（分页合并），比普通站慢。
 - `www.quexs.org` 已写入 `metadata.domains` 用于识别站内链接，
   但 `baseUrls` 只写实测通过的 `http://www.quexs.biz`。
+
+## 2026-12-05 停用（搜索接口失效）
+
+`http://www.quexs.biz/search` 302 跳回首页；`https://www.quexs.biz/search?keyword=...` 两次实测均返回 69603 字节首页模板且 `h4.bookTitle` 恒为 0，搜索能力已废。

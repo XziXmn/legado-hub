@@ -2,7 +2,7 @@ contractVersion: "1.0"
 id: xinjianpan_com
 name: 新键盘小说网
 author: Yunwei
-version: 0.1.0
+version: 0.1.1
 priority: 40
 type: source
 domains:
@@ -14,7 +14,7 @@ capabilities:
   - detail
   - toc
   - chapter
-enabled: true
+enabled: false
 rateLimit:
   perHostConcurrency: 1
   minIntervalMs: 800

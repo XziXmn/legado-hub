@@ -2,7 +2,7 @@ contractVersion: "1.0"
 id: xs63b_com
 name: 小说路上
 author: Yunwei
-version: 0.1.0
+version: 0.1.1
 priority: 40
 type: source
 domains:

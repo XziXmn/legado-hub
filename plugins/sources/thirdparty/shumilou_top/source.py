@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from urllib.parse import urljoin
 
@@ -16,7 +18,7 @@ class Source:
     id = "shumilou_top"
     name = "书迷楼"
     contract_version = "1.0"
-    last_modified = "2026-07-25"
+    last_modified = "2026-12-05"
     base_url = "https://www.shumilou.top"
 
     async def _fetch(self, ctx, url: str, **kwargs) -> str:
@@ -219,11 +221,35 @@ class Source:
         }
 
     def _chapter_page_content(self, ctx, html: str) -> str:
-        """Extract clean text from one chapter page."""
+        """Extract clean text from one chapter page.
+
+        2026-12: the body is no longer inlined as paragraphs. The page now
+        ships ``<div id="chaptercontent" data-raw="<base64 html>">`` and lets
+        client JS decode it, so decode ``data-raw`` first and fall back to the
+        legacy paragraph layout for older cached pages.
+        """
         soup = BeautifulSoup(html or "", "html.parser")
         container = soup.select_one("#chaptercontent")
         if container is None:
             return ""
+
+        raw = str(container.get("data-raw", "") or "").strip()
+        if raw:
+            try:
+                decoded = base64.b64decode(raw).decode("utf-8", "replace")
+            except (ValueError, binascii.Error, UnicodeDecodeError):
+                decoded = ""
+            if decoded:
+                inner = BeautifulSoup(decoded, "html.parser")
+                for tag in inner.find_all(["script", "style", "ins", "center"]):
+                    tag.decompose()
+                blocks = [ctx.clean_text(node.get_text(" ", strip=True)) for node in inner.find_all(["p", "div"])]
+                blocks = [block for block in blocks if block]
+                if blocks:
+                    return "\n\n".join(blocks)
+                text = ctx.clean_text(inner.get_text("\n", strip=True))
+                return text
+
         for tag in container.find_all(["script", "style", "ins", "center"]):
             tag.decompose()
         for div in container.find_all("div"):

@@ -8,3 +8,7 @@
 - 正文：`/shu/{book_id}/{chapter_id}.html`，内容在 `#chaptercontent`；部分章节含 `_2.html` 等同章分页，插件会自动合并。
 
 `.top` 与 `.co` 不是镜像，解析链路不同，本插件不回退到 `.co`。
+
+## 2026-12-05 修复记录
+
+2026-12-05 修复：章节正文不再内联 `<p>`，改为 `<div id="chaptercontent" data-raw="<base64 html>">` 由前端 JS 解码，旧解析器因此恒返回空串。已加 base64 `data-raw` 解码（保留旧段落布局兜底）。实网体检 `search=6 toc=634 chars=1096`。

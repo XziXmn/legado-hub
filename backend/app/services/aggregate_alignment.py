@@ -130,12 +130,18 @@ def chapter_title_similarity(expected_title: str, candidate_title: str) -> float
 
 
 _CHAPTER_ORDINAL_PREFIX = re.compile(
-    r"^\s*第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[章节回卷篇部集]\s*[:：、.．\-_·]*"
+    r"^\s*(?:第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[卷篇部集]\s*[:：、.．\-_·\s]*)?"
+    r"第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[章节回话卷篇部集]\s*[:：、.．\-_·]*"
 )
 
 
 def chapter_name_similarity(expected_title: str, candidate_title: str) -> float:
-    """Compare descriptive names when both titles have chapter ordinals."""
+    """Compare descriptive names when both titles have chapter ordinals.
+
+    A mirror may prefix the volume (``第一卷 第128章 决战``) while the official
+    TOC does not (``第128章 决战``), so the volume prefix is consumed together
+    with the chapter marker before comparing the descriptive remainder.
+    """
     expected = str(expected_title or "")
     candidate = str(candidate_title or "")
     if not _CHAPTER_ORDINAL_PREFIX.match(expected) or not _CHAPTER_ORDINAL_PREFIX.match(candidate):

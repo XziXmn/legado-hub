@@ -22,3 +22,7 @@ persists the resulting cookies for subsequent HTTP requests.
 cd backend
 python scripts/validate_source_plugin.py --plugin ../plugins/sources/thirdparty/69shuba_tw
 ```
+
+## 2026-12-05 停用（403 人机验证）
+
+`https://69shuba.tw` 直连与代理均返回 403 `Please complete human verification to continue`。

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
@@ -38,6 +39,11 @@ def _parse_dt(value: object) -> datetime | None:
         return None
 
 
+def _loose_title_key(value: object) -> str:
+    """Strip whitespace, punctuation and symbols so ``书名？！`` matches ``书名``."""
+    return re.sub(r"[\s\W_]+", "", str(value or "").lower())
+
+
 class SharedBookSourceMapService:
     def __init__(
         self,
@@ -48,6 +54,7 @@ class SharedBookSourceMapService:
         catalog: _CatalogLike | None = None,
         chapter_count_concurrency: int = 4,
         refresh_ttl_hours: int = 6,
+        unhealthy_retry_ttl_minutes: int = 30,
         now_provider: Callable[[], datetime] | None = None,
     ):
         self.library_books = library_books or LibraryBooksService()
@@ -56,6 +63,10 @@ class SharedBookSourceMapService:
         self._catalog = catalog
         self.chapter_count_concurrency = max(1, int(chapter_count_concurrency or 1))
         self.refresh_ttl = timedelta(hours=max(1, int(refresh_ttl_hours or 6)))
+        # Unhealthy/missing-critical-source maps used to be re-searched on every
+        # scheduler pass, which starved the normal update check. Cooldown keeps
+        # one retry per window instead.
+        self.unhealthy_retry_ttl = timedelta(minutes=max(1, int(unhealthy_retry_ttl_minutes or 30)))
         self._now_provider = now_provider or _utc_now
 
     def _now(self) -> datetime:
@@ -75,14 +86,19 @@ class SharedBookSourceMapService:
         if not health:
             return True, "missing_health"
         health_status = str(health.get("status", "") or "").strip()
-        if bool(health.get("missingCriticalSource")):
-            return True, "missing_critical_source"
-        if health_status and health_status not in {"healthy", "stale"}:
-            return True, "unhealthy_status"
         verified_at = _parse_dt(health.get("lastVerifiedAt"))
         if verified_at is None:
             return True, "missing_last_verified_at"
-        if self._now() - verified_at >= self.refresh_ttl:
+        elapsed = self._now() - verified_at
+        if bool(health.get("missingCriticalSource")):
+            if elapsed >= self.unhealthy_retry_ttl:
+                return True, "missing_critical_source"
+            return False, "missing_critical_source_cooling"
+        if health_status and health_status not in {"healthy", "stale"}:
+            if elapsed >= self.unhealthy_retry_ttl:
+                return True, "unhealthy_status"
+            return False, "unhealthy_cooling"
+        if elapsed >= self.refresh_ttl:
             return True, "ttl_expired"
         if health_status == "stale":
             return False, "stale_waiting_ttl"
@@ -127,6 +143,30 @@ class SharedBookSourceMapService:
             target_name=book_name,
             target_author=author,
         )
+        if not third_party_sources:
+            # Titles such as ``是谁让他重生的？！`` are indexed without the
+            # trailing punctuation on most mirrors. Retry with a symbol-free
+            # keyword, then match again against the original title.
+            loose_keyword = _loose_title_key(book_name)
+            if loose_keyword and loose_keyword != book_name:
+                logger.info(
+                    "Source map for %s found nothing for %r; retrying with %r",
+                    aggregate_book_id,
+                    book_name,
+                    loose_keyword,
+                )
+                retry_items = await self.search_coordinator.search_source_map_candidates(
+                    loose_keyword,
+                    source_ids=third_party_source_ids,
+                    limit=None,
+                )
+                if retry_items:
+                    items = retry_items
+                    third_party_sources = self._select_matching_sources(
+                        items,
+                        target_name=book_name,
+                        target_author=author,
+                    )
 
         existing_sources = resolved_payload.get("sources") if isinstance(resolved_payload.get("sources"), list) else []
         primary_source_id = str(resolved_payload.get("primarySourceId", "") or "").strip()
@@ -147,6 +187,7 @@ class SharedBookSourceMapService:
         verified_at = self._now().isoformat()
         missing_critical_source = not any(
             str(item.get("sourceId", "") or "").strip()
+            and str(item.get("sourceId", "") or "").strip() != primary_source_id
             and not self.library_books._is_official(str(item.get("sourceId", "") or ""))
             for item in merged_sources
             if isinstance(item, dict)
@@ -210,6 +251,7 @@ class SharedBookSourceMapService:
         target_author: str,
     ) -> list[dict[str, Any]]:
         name_key = normalize_text(target_name)
+        loose_name_key = _loose_title_key(target_name)
         author_key = normalize_author_key(target_author)
         best_by_source: dict[str, tuple[int, dict[str, Any]]] = {}
         for item in items:
@@ -220,14 +262,27 @@ class SharedBookSourceMapService:
             if not source_id or not raw_book_url:
                 continue
             item_name = normalize_text(item.get("name", ""))
+            loose_item_name = _loose_title_key(item.get("name", ""))
             item_author = normalize_author_key(item.get("author", ""))
-            title_matches = bool(name_key and item_name and (item_name == name_key or name_key in item_name or item_name in name_key))
+            title_matches = bool(
+                name_key
+                and item_name
+                and (item_name == name_key or name_key in item_name or item_name in name_key)
+            )
+            # Punctuation-only differences (``书名？！`` vs ``书名``) still
+            # count as the same work, but keep this branch equality-only so
+            # loose substrings cannot pull in unrelated titles.
+            loose_title_matches = bool(
+                loose_name_key and loose_item_name and loose_item_name == loose_name_key
+            )
             author_matches = not author_key or not item_author or item_author == author_key or author_key in item_author or item_author in author_key
-            if not title_matches or not author_matches:
+            if not (title_matches or loose_title_matches) or not author_matches:
                 continue
             match_score = int(item.get("score", 0) or 0)
             if item_name == name_key:
                 match_score += 1000
+            elif loose_title_matches:
+                match_score += 700
             if author_key and item_author == author_key:
                 match_score += 250
             source_book_id = str(item.get("bookId", "") or "").strip()

@@ -1381,6 +1381,13 @@ class SearchCoordinator:
             return result
         except asyncio.TimeoutError:
             pass  # soft timeout, continue — task is NOT cancelled
+        except asyncio.CancelledError:
+            # The caller cancelled the whole search job. The shielded inner task
+            # keeps running unless it is explicitly cancelled and awaited, which
+            # would leak a live request per cancelled job.
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
         except Exception as exc:
             return cache_fallback() or self._error_result(src_info, exc)
 
@@ -1391,6 +1398,7 @@ class SearchCoordinator:
         remaining = max(0, hard - soft)
         if remaining <= 0:
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             return cached_result or self._timeout_result(src_info, hard)
 
         try:
@@ -1402,9 +1410,15 @@ class SearchCoordinator:
             return result
         except asyncio.TimeoutError:
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             return cached_result or self._timeout_result(src_info, hard)
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
         except Exception as exc:
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             return cached_result or self._error_result(src_info, exc)
 
     def _timeout_result(self, src_info: dict, timeout: float) -> dict:
@@ -1456,9 +1470,22 @@ class SearchCoordinator:
         is_cache_fallback = result.get("_cache_fallback", False)
 
         job.completed_count += 1
+        # A timeout can surface as ``PLUGIN_TIMEOUT`` without the word "timeout"
+        # in the message, or as an ``asyncio.TimeoutError`` whose message does
+        # contain it without the code. Both the counter and the UI label must
+        # agree, otherwise a run can report ``timeoutCount: 0`` next to a
+        # "超时" label (or the reverse) for the same source.
+        is_timeout_err = bool(
+            err
+            and (
+                err.get("code") == "PLUGIN_TIMEOUT"
+                or "timeout" in str(err.get("error", "") or "").lower()
+                or "timeout" in str(err.get("message", "") or "").lower()
+            )
+        )
         if err:
             errors.append(err)
-            if "timeout" in str(err.get("error", "")).lower() or err.get("code") == "PLUGIN_TIMEOUT":
+            if is_timeout_err:
                 job.timeout_count += 1
 
         if items:
@@ -1495,7 +1522,7 @@ class SearchCoordinator:
 
         status_label = "成功"
         if err:
-            status_label = "超时" if "timeout" in str(err.get("error", "")).lower() else "失败"
+            status_label = "超时" if is_timeout_err else "失败"
         elif not items:
             status_label = "无结果"
         if is_cache_fallback and items:

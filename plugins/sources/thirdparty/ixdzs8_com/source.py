@@ -7,6 +7,8 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
+from app.source_plugins.errors import FetchHttp4xx
+
 
 class Source:
     id = "ixdzs8_com"
@@ -30,10 +32,17 @@ class Source:
         keyword = (keyword or "").strip()
         if not keyword:
             return []
-        html = await ctx.access.http.fetch_text(
-            f"{self.base_url}/bsearch",
-            params={"q": keyword, "page": max(page, 1)},
-        )
+        try:
+            html = await ctx.access.http.fetch_text(
+                f"{self.base_url}/bsearch",
+                params={"q": keyword, "page": max(page, 1)},
+            )
+        except FetchHttp4xx as exc:
+            # The live site answers 404 for an empty search result set, which is
+            # a normal miss rather than a transport failure.
+            if str(exc).strip() == "HTTP 404":
+                return []
+            raise
         items: list[dict] = []
         for node in BeautifulSoup(html or "", "html.parser").select("ul.u-list > li"):
             link = node.select_one("h3.bname a[href]")

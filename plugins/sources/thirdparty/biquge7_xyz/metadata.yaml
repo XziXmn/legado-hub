@@ -1,0 +1,39 @@
+contractVersion: "1.0"
+id: biquge7_xyz
+name: 新笔趣阁(biquge7)
+author: Yunwei
+version: 0.1.0
+type: source
+domains:
+  - www.biquge7.xyz
+  - biquge7.xyz
+  - cdn.biquge7.top
+baseUrls:
+  - https://www.biquge7.xyz
+capabilities:
+  - search
+  - detail
+  - toc
+  - chapter
+auth:
+  mode: none
+  # Public catalog, no login and no cookie-gated step. Keep this empty so the
+  # host never pins a site marker cookie for the plugin.
+  cookieDomains: []
+content:
+  access: free
+enabled: true
+rateLimit:
+  perHostConcurrency: 3
+  minIntervalMs: 300
+proxy:
+  mode: auto
+  required: false
+tags:
+  - html
+  - no-login
+sourceSeed:
+  type: manual
+  upstreamId: biquge7.xyz
+  upstreamFile: ""
+  upstreamCommit: ""

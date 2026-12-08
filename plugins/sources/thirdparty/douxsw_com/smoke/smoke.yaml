@@ -1,0 +1,74 @@
+keyword: 人在港综，你管这叫卧底？
+fixtures:
+  search:
+    url: https://m.douxsw.com/search/
+    file: search.html
+  detail:
+    url: https://m.douxsw.com/bqg/1086516/
+    file: toc_01.html
+  toc:
+    url: https://m.douxsw.com/bqg/1086516/
+    file: toc_01.html
+  chapter:
+    url: https://m.douxsw.com/bqg/1086516/264554400.html
+    file: chapter.html
+extraFixtures:
+  - url: https://m.douxsw.com/bqg/1086516/264554400_2.html
+    file: chapter_p2.html
+  - url: https://m.douxsw.com/bqg/1086516_2/
+    file: toc_02.html
+  - url: https://m.douxsw.com/bqg/1086516_3/
+    file: toc_03.html
+  - url: https://m.douxsw.com/bqg/1086516_4/
+    file: toc_04.html
+  - url: https://m.douxsw.com/bqg/1086516_5/
+    file: toc_05.html
+  - url: https://m.douxsw.com/bqg/1086516_6/
+    file: toc_06.html
+  - url: https://m.douxsw.com/bqg/1086516_7/
+    file: toc_07.html
+  - url: https://m.douxsw.com/bqg/1086516_8/
+    file: toc_08.html
+  - url: https://m.douxsw.com/bqg/1086516_9/
+    file: toc_09.html
+  - url: https://m.douxsw.com/bqg/1086516_10/
+    file: toc_10.html
+  - url: https://m.douxsw.com/bqg/1086516_11/
+    file: toc_11.html
+  - url: https://m.douxsw.com/bqg/1086516_12/
+    file: toc_12.html
+  - url: https://m.douxsw.com/bqg/1086516_13/
+    file: toc_13.html
+  - url: https://m.douxsw.com/bqg/1086516_14/
+    file: toc_14.html
+  - url: https://m.douxsw.com/bqg/1086516_15/
+    file: toc_15.html
+  - url: https://m.douxsw.com/bqg/1086516_16/
+    file: toc_16.html
+  - url: https://m.douxsw.com/bqg/1086516_17/
+    file: toc_17.html
+  - url: https://m.douxsw.com/bqg/1086516_18/
+    file: toc_18.html
+  - url: https://m.douxsw.com/bqg/1086516_19/
+    file: toc_19.html
+  - url: https://m.douxsw.com/bqg/1086516_20/
+    file: toc_20.html
+expect:
+  search:
+    minResults: 1
+    firstName: 人在港综，你管这叫卧底？
+  detail:
+    name: 人在港综，你管这叫卧底？
+    author: 不吃葱花
+    hasTocUrl: true
+  toc:
+    complete: true
+    expectedCount: 394
+    firstTitleContains: 第一章 有这么当老大的吗
+    lastTitleContains: 完本感言
+    requireUniqueChapterUrls: true
+    requireSequentialIndexes: true
+  chapter:
+    sampleIndex: 1
+    minContentLength: 2000
+    titleContains: 第一章 有这么当老大的吗

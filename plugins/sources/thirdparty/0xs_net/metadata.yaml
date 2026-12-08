@@ -2,7 +2,7 @@ contractVersion: "1.0"
 id: 0xs_net
 name: 零点小说
 author: Yunwei
-version: 0.2.1
+version: 0.2.2
 type: source
 domains:
   - 0xs.net
@@ -13,7 +13,7 @@ capabilities:
   - detail
   - toc
   - chapter
-enabled: true
+enabled: false
 rateLimit:
   perHostConcurrency: 3
   minIntervalMs: 1000

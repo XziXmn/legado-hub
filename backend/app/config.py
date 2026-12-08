@@ -22,6 +22,16 @@ APP_NAME = "LegadoHub"
 APP_VERSION = "0.4.6"
 APP_PHASE = "plugin-runtime-stage-3"
 
+# Used whenever the operator leaves ``search.defaultUserAgent`` blank. A site
+# fronted by a WAF answers an empty ``User-Agent`` with 403, and the runtime
+# cannot tell that apart from a real block, so the fallback is applied at the
+# single config getter instead of inside every plugin.
+FALLBACK_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
 HOST = "127.0.0.1"
 PORT = 8765
 ADMIN_PORT = 8766
@@ -45,7 +55,13 @@ def read_secret(name: str) -> str:
 
 
 def get_default_user_agent() -> str:
-    """Return the global default User-Agent from app_config.json if available."""
+    """Return the global default User-Agent, never an empty string.
+
+    ``search.defaultUserAgent`` is intentionally allowed to stay blank in
+    ``app_config.json`` so the console can show "unset". Runtime callers must
+    still send a browser UA: an empty header is rejected by several site WAFs
+    (see ``bqg_info``), which surfaces as a misleading HTTP 403 on every stage.
+    """
     try:
         from app.core.app_config import AppConfig
 
@@ -54,7 +70,7 @@ def get_default_user_agent() -> str:
             return ua.strip()
     except Exception:
         pass
-    return ""
+    return FALLBACK_DEFAULT_USER_AGENT
 
 
 def get_app_info() -> dict:

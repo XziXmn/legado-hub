@@ -1,0 +1,43 @@
+contractVersion: "1.0"
+id: m_2kk_la
+name: 爱看小说(2kk)
+author: Yunwei
+version: 0.1.0
+type: source
+domains:
+  - m.2kk.la
+  - 2kk.la
+baseUrls:
+  - http://m.2kk.la
+capabilities:
+  - search
+  - detail
+  - toc
+  - chapter
+auth:
+  mode: none
+  # Public catalog. The site sets no cookie-gated step, so keep this empty and
+  # let the host avoid persisting any site marker for the plugin.
+  cookieDomains: []
+content:
+  access: free
+enabled: true
+rateLimit:
+  perHostConcurrency: 3
+  minIntervalMs: 300
+proxy:
+  mode: auto
+  required: false
+adPatterns:
+  # Inline reader watermark repeated on every page of a chapter.
+  - '最新网址[：:]\s*m\.2kk\.la'
+  # Same-chapter pagination footer. Both are exact site strings, never prose.
+  - '[（(]本章未完，请点击下一页继续阅读[）)]'
+tags:
+  - html
+  - no-login
+sourceSeed:
+  type: manual
+  upstreamId: m.2kk.la
+  upstreamFile: ""
+  upstreamCommit: ""

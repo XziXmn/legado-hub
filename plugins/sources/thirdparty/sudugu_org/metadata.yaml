@@ -2,12 +2,16 @@ contractVersion: "1.0"
 id: sudugu_org
 name: 速读谷
 author: Yunwei
-version: 0.1.5
+version: 0.1.7
 type: source
 domains:
+  - sudugu520.com
+  - sudugu.cc
   - sudugu.org
   - sudugu.co
 baseUrls:
+  - https://www.sudugu520.com
+  - https://www.sudugu.cc
   - https://www.sudugu.org
   - https://www.sudugu.co
 capabilities:

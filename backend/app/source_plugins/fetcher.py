@@ -99,7 +99,7 @@ class Fetcher:
         proxy_mode: str = "auto",
         proxy_config: dict | None = None,
     ):
-        self.user_agent = user_agent or get_default_user_agent()
+        self.user_agent = (user_agent or "").strip() or get_default_user_agent()
         self.timeout = timeout
         self.proxy_url = proxy_url
         self.proxy_mode = proxy_mode
@@ -120,6 +120,24 @@ class Fetcher:
             self._client = client
             self._owns_client = False
         return client
+
+    def _apply_user_agent(self, req_headers: dict) -> None:
+        """Ensure a non-empty ``User-Agent`` on an outgoing request.
+
+        A caller-provided UA wins (header lookup is case-insensitive). A blank
+        or missing value is replaced by ``self.user_agent``; if that is somehow
+        empty too the header is dropped instead of being sent as
+        ``User-Agent: ""``, which several site WAFs answer with HTTP 403.
+        """
+        for key in [k for k in req_headers if str(k).lower() == "user-agent"]:
+            value = str(req_headers.get(key, "") or "").strip()
+            if value:
+                req_headers[key] = value
+                return
+            req_headers.pop(key, None)
+        fallback = (self.user_agent or "").strip()
+        if fallback:
+            req_headers["User-Agent"] = fallback
 
     def _get_cookie_header(self, url: str) -> str:
         from urllib.parse import urlparse
@@ -184,14 +202,22 @@ class Fetcher:
         urls: list[str],
         *,
         limit: int | None = None,
+        headers: dict | None = None,
+        timeout: float | None = None,
+        impersonate: str | None = None,
+        proxy: bool = True,
     ) -> list[str]:
-        sem = asyncio.Semaphore(limit if limit is not None else 6)
+        if not urls:
+            return []
+        sem = asyncio.Semaphore(max(1, limit if limit is not None else 6))
 
-        async def _one(url: str) -> str:
+        async def fetch_one(url: str) -> str:
             async with sem:
-                return await self.fetch_text(url)
+                return await self.fetch_text(
+                    url, headers=headers, timeout=timeout, impersonate=impersonate, proxy=proxy,
+                )
 
-        return await asyncio.gather(*[_one(u) for u in urls])
+        return await asyncio.gather(*(fetch_one(url) for url in urls))
 
     async def _fetch(
         self,
@@ -259,7 +285,7 @@ class Fetcher:
         else:
             client = await self._client_instance()
         req_headers = dict(headers) if headers else {}
-        req_headers.setdefault("User-Agent", self.user_agent)
+        self._apply_user_agent(req_headers)
         cookie_hdr = self._get_cookie_header(url)
         if cookie_hdr:
             req_headers.setdefault("Cookie", cookie_hdr)
@@ -343,7 +369,7 @@ class Fetcher:
             raise FetchNetworkError("curl_cffi is required for impersonated fetch") from exc
 
         req_headers = dict(headers) if headers else {}
-        req_headers.setdefault("User-Agent", self.user_agent)
+        self._apply_user_agent(req_headers)
         cookie_hdr = self._get_cookie_header(url)
         if cookie_hdr:
             req_headers.setdefault("Cookie", cookie_hdr)

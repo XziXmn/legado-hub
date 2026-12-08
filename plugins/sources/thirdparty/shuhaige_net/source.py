@@ -12,7 +12,7 @@ class Source:
     id = "shuhaige_net"
     name = "书海阁小说网"
     contract_version = "1.0"
-    last_modified = "2026-06-10"
+    last_modified = "2026-12-05"
     base_url = "https://www.shuhaige.net"
     explore_url = "https://m.shuhaige.net"
     headers = {}
@@ -23,6 +23,28 @@ class Source:
         {"groupId": "goodnew", "title": "新书榜单", "url": "/goodnew/{page}.html", "kind": "new"},
         {"groupId": "shuku_all", "title": "书库全部", "url": "/shuku/0_0_0_{page}.html", "kind": "category"},
     ]
+
+    _FIELD_LABEL_RE = re.compile(r"(作者|状态|分类|字数|最新章节|更新时间)\s*[：:]")
+
+    @classmethod
+    def _labelled_fields(cls, text: str) -> dict[str, str]:
+        """Split one search-row `dd` into `label -> value` pairs.
+
+        The listing renders several fields inside a single `dd`, e.g.
+        `作者：<span>忘语</span>状态：<span>已完结</span>字数：<span>1875万字</span>`,
+        so the raw text arrives glued together with no separators. Splitting on
+        the label markers keeps each value intact without depending on span
+        order, and tolerates rows that only carry part of the fields.
+        """
+        source = text or ""
+        matches = list(cls._FIELD_LABEL_RE.finditer(source))
+        fields: dict[str, str] = {}
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+            value = source[match.end():end].strip()
+            if value:
+                fields[match.group(1)] = value
+        return fields
 
     async def explore_groups(self, ctx):
         return [
@@ -101,7 +123,13 @@ class Source:
                 continue
         if not items:
             items = await self._search_from_explore(ctx, keyword)
-        return await enrich_search_items_from_detail(self, ctx, items)
+        # Only rows that still miss an author need a detail() call, and a single
+        # one is enough to keep the search inside its latency budget.
+        if any(not item.get("author") for item in items):
+            return await enrich_search_items_from_detail(
+                self, ctx, items, limit=1, timeout=2.5, fields=("author",)
+            )
+        return items
 
     async def _search_from_explore(self, ctx, keyword: str):
         matched = []
@@ -122,33 +150,45 @@ class Source:
             if name_node:
                 name = name_node[0].text_content().strip()
                 href = name_node[0].get("href", "")
-                author = ""
-                latest = ""
-                for dd in ctx.select(row, "dd"):
-                    text = dd.text_content()
-                    if "作者" in text:
-                        span = dd.find("span")
-                        if span is not None:
-                            author = span.text_content().strip()
-                    if "最新" in text or "更新" in text:
-                        a = dd.find("a")
-                        if a is not None:
-                            latest = a.text_content().strip()
             else:
                 name = row.get("title", "") or row.text_content().strip()
                 href = row.get("href", "")
-                author = ""
-                latest = ""
             book_url = urljoin(base_for_join, href)
             if not name or book_url in seen:
                 continue
             seen.add(book_url)
+
+            # The desktop listing already carries every field the search UI
+            # shows, so parse all of them here. Leaving them empty used to force
+            # a detail() fetch per result, and each detail page ships the whole
+            # catalog (~206KB), which blew the 8s search budget.
+            cover = ctx.attr(row, "dt img", "src") or ctx.attr(row, "img", "src") or ""
+            intro = ctx.text(row, "dd.book_des") or ctx.text(row, ".book_des") or ""
+            author = ""
+            status = ""
+            category = ""
+            word_count = ""
+            latest = ""
+            update_time = ""
+            for dd in ctx.select(row, "dd"):
+                fields = self._labelled_fields(ctx.clean_text(dd.text_content()))
+                author = author or fields.get("作者", "")
+                status = status or fields.get("状态", "")
+                category = category or fields.get("分类", "")
+                word_count = word_count or fields.get("字数", "")
+                latest = latest or fields.get("最新章节", "")
+                update_time = update_time or fields.get("更新时间", "")
             items.append({
                 "sourceId": self.id,
                 "name": name,
                 "author": author,
                 "bookUrl": book_url,
+                "coverUrl": urljoin(base_for_join, cover) if cover else "",
+                "intro": intro,
+                "kind": " / ".join(part for part in (category, status) if part),
                 "lastChapter": latest,
+                "wordCount": word_count,
+                "updateTime": update_time,
             })
         return items
 

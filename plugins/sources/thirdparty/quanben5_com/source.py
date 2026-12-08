@@ -17,7 +17,7 @@ class Source:
     id = "quanben5_com"
     name = "全本小说网"
     contract_version = "1.0"
-    last_modified = "2026-06-10"
+    last_modified = "2026-12-05"
     base_url = "https://quanben5.com"
 
     _SEARCH_TOKEN_CHARS = "PXhw7UT1B0a9kQDKZsjIASmOezxYG4CHo5Jyfg2b8FLpEvRr3WtVnlqMidu6cN"
@@ -87,7 +87,11 @@ class Source:
         if not items:
             items = await self._search_from_explore(ctx, keyword)
         if items:
-            return await enrich_search_items_from_detail(self, ctx, items)
+            # Only the first few hits need detail enrichment; enriching every
+            # result pulls the 300KB+ catalog page for each one and overruns
+            # the host's 20s search budget.
+            exact = [item for item in items if item.get("name") == keyword.strip()]
+            return await enrich_search_items_from_detail(self, ctx, exact or items[:3])
         if search_error is not None:
             raise search_error
         return []

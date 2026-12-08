@@ -4549,14 +4549,30 @@ class AggregateProcessor:
                 continue
             ch_index = int(ch.get("index") or position)
             index_gap = abs(ch_index - int(target_index or 0))
-            if target_index and index_gap > CANDIDATE_TITLE_MAX_INDEX_DRIFT:
-                continue
             title = str(ch.get("title", "") or "")
+            candidate_ordinal = self._chapter_ordinal_from_title(title)
+            if target_index and index_gap > CANDIDATE_TITLE_MAX_INDEX_DRIFT:
+                # A long book accumulates multi-page announcements and volume
+                # restarts, so a mirror's ordinal can sit far from the official
+                # TOC index (533 catalog rows for 486 chapters). Accept a
+                # distant row only when both the ordinal and the descriptive
+                # chapter name agree at high confidence.
+                if not self._distant_ordinal_match_allowed(
+                    target_index=target_index,
+                    target_ordinal=target_ordinal,
+                    candidate_index=ch_index,
+                    candidate_ordinal=candidate_ordinal,
+                    index_gap=index_gap,
+                ):
+                    continue
+                rank = self._candidate_title_match_rank(target_title, title)
+                if rank is not None and rank[0] == 0:
+                    title_matches.append((rank, index_gap, ch))
+                continue
             rank = self._candidate_title_match_rank(target_title, title)
             if rank is not None:
                 title_matches.append((rank, index_gap, ch))
                 continue
-            candidate_ordinal = self._chapter_ordinal_from_title(title)
             if (
                 ch_index
                 and target_index
@@ -4576,6 +4592,43 @@ class AggregateProcessor:
             return [item[2] for item in title_matches[:3]]
         index_fallbacks.sort(key=lambda item: item[0])
         return [item[1] for item in index_fallbacks[:3]]
+
+    @staticmethod
+    def _distant_ordinal_match_allowed(
+        *,
+        target_index: int,
+        target_ordinal: int | None,
+        candidate_index: int,
+        candidate_ordinal: int | None,
+        index_gap: int,
+    ) -> bool:
+        """Allow a far catalog row only for a high-confidence ordinal match.
+
+        Long serials interleave volume restarts, top-up notices and leave
+        requests into the same catalog, which pushes a mirror row tens of
+        positions away from the official index while the chapter ordinal and
+        descriptive title still agree. Both indexes must stay proportional to
+        their own ordinal before the name comparison is trusted.
+        """
+        if target_ordinal is None or candidate_ordinal is None:
+            return False
+        if target_ordinal < 20 or candidate_ordinal < 20:
+            return False
+        if abs(target_ordinal - candidate_ordinal) > 5:
+            return False
+        if abs(target_index - target_ordinal) > max(
+            CANDIDATE_TITLE_MAX_INDEX_DRIFT, int(target_index * 0.25)
+        ):
+            return False
+        if abs(candidate_index - candidate_ordinal) > max(
+            CANDIDATE_TITLE_MAX_INDEX_DRIFT, int(candidate_index * 0.25)
+        ):
+            return False
+        allowed_gap = max(
+            CANDIDATE_TITLE_MAX_INDEX_DRIFT,
+            int(max(target_index, candidate_index) * 0.20),
+        )
+        return index_gap <= allowed_gap
 
     def _candidate_title_match_rank(
         self,
@@ -4645,12 +4698,24 @@ class AggregateProcessor:
         }
 
     def _chapter_ordinal_from_title(self, title: str) -> int | None:
+        """Extract the chapter ordinal, preferring the chapter marker.
+
+        Volume markers are only a fallback: for a title like
+        ``第一卷 第128章 决战`` the chapter number (128) is the ordinal callers
+        compare against the TOC index, while taking the volume number (1) would
+        make every chapter of a volume look identical.
+        """
         from app.services.aggregate_alignment import _parse_chinese_number
 
-        match = re.search(r"第\s*([零〇一二两三四五六七八九十百千万\d]+)\s*[章节回卷篇部集]", str(title or ""))
-        if not match:
-            return None
-        return _parse_chinese_number(match.group(1))
+        text = str(title or "")
+        for pattern in (
+            r"第\s*([零〇一二两三四五六七八九十百千万\d]+)\s*[章节回话]",
+            r"第\s*([零〇一二两三四五六七八九十百千万\d]+)\s*[卷篇部集]",
+        ):
+            match = re.search(pattern, text)
+            if match:
+                return _parse_chinese_number(match.group(1))
+        return None
 
     def _handle_processing_error(
         self,

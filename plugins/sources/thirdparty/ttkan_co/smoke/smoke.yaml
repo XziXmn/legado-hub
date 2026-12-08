@@ -1,27 +1,33 @@
-keyword: 慶餘年
+keyword: 凡人修仙传
 fixtures:
   search:
-    url: https://www.ttkan.co/novel/search
+    url: https://www.ttkan.cc/book/so/%E5%87%A1%E4%BA%BA%E4%BF%AE%E4%BB%99%E4%BC%A0.html
     file: search.html
   detail:
-    url: https://www.ttkan.co/novel/chapters/qingyunian-maoni
+    url: https://www.ttkan.cc/book/6jkN92NxriEbHMY23hIaA2.html
     file: detail.html
   toc:
-    url: https://www.ttkan.co/novel/chapters/qingyunian-maoni
+    url: https://www.ttkan.cc/book/chapter/6jkN92NxriEbHMY23hIaA2.html
     file: toc.html
   chapter:
-    url: https://www.ttkan.co/novel/pagea/qingyunian-maoni_1.html
+    url: https://www.ttkan.cc/book/6jkN92NxriEbHMY23hIaA2/1C4RLezH7CwCVAPxwk0bCZ.html
     file: chapter.html
 expect:
   search:
     minResults: 1
+    firstName: 凡人修仙传
   detail:
-    name: 庆余年
-    author: 猫腻
+    name: 凡人修仙传
+    author: 忘语
     hasTocUrl: true
   toc:
-    minChapters: 1
-    firstTitleContains: 楔子
+    complete: true
+    expectedCount: 2601
+    firstTitleContains: 呵呵！终于上架了！
+    lastTitleContains: 忘语新书《玄界之门》
+    requireUniqueChapterUrls: true
+    requireSequentialIndexes: true
   chapter:
-    minContentLength: 200
-    titleContains: 楔子
+    sampleIndex: 1000
+    minContentLength: 2000
+    titleContains: 第九百二十九章

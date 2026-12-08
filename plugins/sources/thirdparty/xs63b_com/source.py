@@ -233,7 +233,10 @@ class Source:
         if any(index < 0 or index >= len(decoded) for index in order):
             raise ValueError("xs63b continuation index is out of range")
         slug = "".join(decoded[index] for index in order)
-        if not re.fullmatch(r"[A-Za-z0-9]+", slug):
+        # The site builds continuation stems from a base64 alphabet, so ``+``,
+        # ``-`` and ``_`` legitimately appear. Keep the check strict enough to
+        # reject path separators and traversal while allowing those characters.
+        if not re.fullmatch(r"[A-Za-z0-9+_-]+={0,2}", slug):
             raise ValueError("invalid xs63b continuation slug")
         return current_url.rsplit("/", 1)[0] + "/" + slug + ".html"
 
@@ -267,7 +270,11 @@ class Source:
 
     def _chapter_url(self, url: str) -> str:
         value = self._local_url(url)
-        if not re.fullmatch(r"/[a-z0-9_-]+/[a-z0-9_-]+/[A-Za-z0-9]+\.html", urlparse(value).path, re.I):
+        if not re.fullmatch(
+            r"/[a-z0-9_-]+/[a-z0-9_-]+/[A-Za-z0-9+_-]+={0,2}\.html",
+            urlparse(value).path,
+            re.I,
+        ):
             raise ValueError("invalid xs63b chapter URL")
         return value
 

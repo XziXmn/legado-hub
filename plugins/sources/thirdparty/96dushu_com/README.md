@@ -23,3 +23,7 @@ Fixtures cover `search`, `detail`, `toc`, and `chapter` under `smoke/fixtures/`.
 cd backend
 python scripts/validate_source_plugin.py --plugin ../plugins/sources/thirdparty/96dushu_com
 ```
+
+## 2026-12-05 停用（Cloudflare 挑战 + 搜索无索引）
+
+站点返回 Cloudflare challenge；`search_provider`（duckduckgo/bing/google）对 `www.96dushu.com` 命中 0 条。

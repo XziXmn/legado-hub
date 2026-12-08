@@ -81,6 +81,9 @@ class Source:
             cover = image.get("src", "") if image is not None else ""
         category = self._meta(soup, "og:novel:category")
         status = self._meta(soup, "og:novel:status")
+        chapter_count = self._catalog_total(soup)
+        if not chapter_count:
+            chapter_count = len(self._parse_chapters(ctx, str(soup), self._book_id(book_url), set()))
         return {
             "sourceId": self.id,
             "name": self._meta(soup, "og:novel:book_name") or self._text(soup, ".info h1"),
@@ -89,10 +92,12 @@ class Source:
             "coverUrl": self._local_url(cover) if cover else "",
             "intro": self._meta(soup, "og:description") or self._text(soup, ".desc"),
             "kind": " / ".join(part for part in (category, status) if part),
+            "bookStatus": status,
             "lastChapter": self._meta(soup, "og:novel:latest_chapter_name") or self._text(soup, '.info p a[rel="nofollow"]'),
             "wordCount": "",
             "updateTime": self._meta(soup, "og:novel:update_time"),
             "tocUrl": book_url,
+            "chapterCount": chapter_count,
             "authRequired": False,
         }
 
@@ -107,6 +112,20 @@ class Source:
             if url not in urls:
                 urls.append(url)
         return urls
+
+    def _catalog_total(self, soup) -> int:
+        """Read the chapter total from the catalog pagination select.
+
+        The live template labels each option as ``第521章 - 533章``; the highest
+        number in the last option is the book total. Fall back to the links on
+        the current page when the select is absent.
+        """
+        options = soup.select('select[name="pageselect"] option[value]')
+        for option in reversed(options):
+            numbers = re.findall(r"\d+", option.get_text(" ", strip=True))
+            if numbers:
+                return int(numbers[-1])
+        return 0
 
     def _parse_chapters(self, ctx, html: str, book_id: str, seen: set[str]) -> list[dict]:
         soup = BeautifulSoup(html or "", "html.parser")
@@ -146,8 +165,12 @@ class Source:
         urls = self._catalog_urls(BeautifulSoup(first_html, "html.parser"), toc_url)
         chapters: list[dict] = []
         seen: set[str] = set()
-        for index, url in enumerate(urls):
-            html = first_html if index == 0 else await self._fetch(ctx, url, headers={"Referer": toc_url})
+        pages = [first_html]
+        if len(urls) > 1:
+            pages.extend(
+                await ctx.access.http.fetch_many(urls[1:], headers={"Referer": toc_url}, limit=3)
+            )
+        for html in pages:
             chapters.extend(self._parse_chapters(ctx, html, book_id, seen))
         return chapters
 

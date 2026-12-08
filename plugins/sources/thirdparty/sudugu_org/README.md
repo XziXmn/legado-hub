@@ -24,3 +24,7 @@ Fixtures cover `search`, `detail`, `toc`, and `chapter` under `smoke/fixtures/`.
 cd backend
 python scripts/validate_source_plugin.py --plugin ../plugins/sources/thirdparty/sudugu_org
 ```
+
+## 2026-12-05 修复记录
+
+2026-12-05 修复：`www.sudugu.org` / `www.sudugu.co` 现在是**裸域 301**（`Location: https://www.sudugu520.com`，路径被丢弃），旧 `base_url` 拼出的 `/697/`、`/i/sor.aspx?key=` 全部落到首页 HTML，因此目录恒为空。已把 `base_url`/`backup_url` 迁到 `sudugu520.com`/`sudugu.cc`，新增 `_normalize_url()` 把历史链接里的旧域统一改写（保留 path/query），正文首行重复标题已剔除。实网体检 `search=1 toc=2528 chars=2491`。

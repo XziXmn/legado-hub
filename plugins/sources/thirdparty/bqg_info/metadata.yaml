@@ -1,0 +1,42 @@
+contractVersion: "1.0"
+id: bqg_info
+name: 笔趣阁info
+author: Yunwei
+version: 0.1.0
+type: source
+domains:
+  - www.bqg.info
+  - bqg.info
+baseUrls:
+  - https://www.bqg.info
+capabilities:
+  - search
+  - detail
+  - toc
+  - chapter
+auth:
+  mode: none
+  # Keep this empty: the site answers each search with `Set-Cookie:
+  # ss_search_delay=1`, and the host CookieStore keeps cookie values without
+  # their expiry. Declaring a domain would pin that marker forever and lock
+  # search out for good.
+  cookieDomains: []
+content:
+  access: free
+enabled: true
+rateLimit:
+  perHostConcurrency: 3
+  minIntervalMs: 600
+proxy:
+  mode: always
+  required: false
+tags:
+  - html
+  - no-login
+sourceSeed:
+  type: so-novel
+  upstreamId: www_bqg_info
+  upstreamFile: bundle/rules/main.json
+  upstreamCommit: ""
+adPatterns:
+  - "^\\[笔趣阁信息\\]:bqg\\.info 超级好记[！!]$"

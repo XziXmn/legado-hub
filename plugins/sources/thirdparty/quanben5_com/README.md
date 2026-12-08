@@ -20,3 +20,7 @@ Fixtures cover `search`, `detail`, `toc`, and `chapter` under `smoke/fixtures/`.
 cd backend
 python scripts/validate_source_plugin.py --plugin ../plugins/sources/thirdparty/quanben5_com
 ```
+
+## 2026-12-05 修复记录
+
+2026-12-05 修复：链路本身可用（toc 2453），但 `search()` 对所有命中都做详情 enrichment，每个都拉 337KB 目录页，越过 20s 超时。已改成只对 `exact or items[:3]` 做 enrichment。实网体检 `search=1 toc=2453 chars=11970 6705ms`。

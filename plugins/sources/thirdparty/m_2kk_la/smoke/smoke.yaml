@@ -1,0 +1,38 @@
+keyword: 凡人修仙传
+fixtures:
+  search:
+    url: http://m.2kk.la/search.php
+    file: search.html
+  detail:
+    url: http://m.2kk.la/ks24822/
+    file: detail.html
+  toc:
+    url: http://m.2kk.la/ks24822/all.html
+    file: toc.html
+  chapter:
+    url: http://m.2kk.la/ks24822/9853228.html
+    file: chapter_p1.html
+extraFixtures:
+  - url: http://m.2kk.la/ks24822/9853228_2.html
+    file: chapter_p2.html
+  - url: http://m.2kk.la/ks24822/9853228_3.html
+    file: chapter_p3.html
+expect:
+  search:
+    minResults: 1
+    firstName: 凡人修仙传
+  detail:
+    name: 凡人修仙传
+    author: 忘语
+    hasTocUrl: true
+  toc:
+    complete: true
+    expectedCount: 2565
+    firstTitleContains: 第一章 山边小村
+    lastTitleContains: 忘语新书《玄界之门》
+    requireUniqueChapterUrls: true
+    requireSequentialIndexes: true
+  chapter:
+    sampleIndex: 1
+    minContentLength: 2000
+    titleContains: 第一章 山边小村

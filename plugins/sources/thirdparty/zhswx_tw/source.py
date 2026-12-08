@@ -16,7 +16,7 @@ class Source:
     id = "zhswx_tw"
     name = "宙斯小说网"
     contract_version = "1.0"
-    last_modified = "2026-07-30"
+    last_modified = "2026-12-05"
     base_url = "https://tw.zhswx.com"
 
     def _s(self, ctx, value: str) -> str:
@@ -24,12 +24,15 @@ class Source:
         return ctx.to_simplified(ctx.clean_text(value or ""))
 
     async def _fetch(self, ctx, url: str, **kwargs) -> str:
-        """Fetch a site page through the browser bridge (fingerprint-gated HTML)."""
-        return await ctx.access.browser.fetch_text(
+        """Fetch a site page through the host-owned HTTP bridge.
+
+        2026-12: the site serves plain server-rendered HTML again, so the
+        headless browser hop is no longer needed. The detail page keeps the
+        full catalog at ``/chapter/<id>.html``.
+        """
+        return await ctx.access.http.fetch_text(
             urljoin(self.base_url, url),
-            stage="page",
-            wait_ms=4000,
-            timeout_ms=45000,
+            headers={"accept-language": "zh-TW,zh;q=0.9"},
             **kwargs,
         )
 
@@ -188,15 +191,20 @@ class Source:
         }
 
     def _chapter_content(self, ctx, html: str, title: str) -> str:
-        """Convert the paragraph layout into clean plain text."""
+        """Convert the paragraph layout into clean plain text.
+
+        Lines are separated by ``<br/><p/>`` instead of real ``<p>`` tags, so
+        the fallback line split is the primary path here.
+        """
         soup = BeautifulSoup(html or "", "html.parser")
-        # The chapter body is the first large text div after the title/center info.
-        container = None
-        for div in soup.find_all("div"):
-            style = div.get("style", "")
-            if "font-size" in style and "line-height" in style and div.find("br"):
-                container = div
-                break
+        # Several divs share the ``font-size`` + ``line-height`` styling (the ad
+        # slots do too), so pick the one that actually holds the chapter body.
+        candidates = [
+            div
+            for div in soup.find_all("div")
+            if "font-size" in div.get("style", "") and "line-height" in div.get("style", "")
+        ]
+        container = max(candidates, key=lambda node: len(node.get_text(strip=True)), default=None)
         if container is None:
             return ""
         for tag in container.find_all(["script", "style", "ins", "center"]):

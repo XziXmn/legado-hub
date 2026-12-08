@@ -16,7 +16,7 @@ class Source:
     id = "hjwzw_com"
     name = "黄金屋中文"
     contract_version = "1.0"
-    last_modified = "2026-07-30"
+    last_modified = "2026-12-05"
     base_url = "https://tw.hjwzw.com"
     headers = {"accept-language": "zh-TW,zh;q=0.9"}
 
@@ -43,27 +43,57 @@ class Source:
         return await enrich_search_items_from_detail(self, ctx, exact or items)
 
     def _parse_search(self, ctx, html: str) -> list[dict]:
-        """Parse table-based search cards without depending on hashed classes."""
+        """Parse search results.
+
+        The 2026-12 template answers an exact title match with the book detail
+        page itself (only OpenGraph ``og:novel:*`` meta tags), and a partial
+        match with ``div.list-book`` cards. Older ``span.wd10`` table rows are
+        gone, so both shapes are handled here.
+        """
         soup = BeautifulSoup(html or "", "html.parser")
         items: list[dict] = []
         seen: set[str] = set()
-        for title_link in soup.select('span.wd10 a[href^="/Book/"]'):
-            href = title_link.get("href", "")
+
+        # Shape 1: exact hit redirects to the book detail page.
+        detail_name = self._meta_from_soup(soup, "og:novel:book_name")
+        if detail_name:
+            detail_url = self._meta_from_soup(soup, "og:url")
+            if detail_url:
+                items.append(
+                    {
+                        "sourceId": self.id,
+                        "name": self._s(ctx, detail_name),
+                        "author": self._s(ctx, self._meta_from_soup(soup, "og:novel:author")),
+                        "bookUrl": detail_url,
+                        "coverUrl": self._meta_from_soup(soup, "og:image"),
+                        "intro": self._s(ctx, self._meta_from_soup(soup, "og:description")),
+                        "kind": self._s(ctx, self._meta_from_soup(soup, "og:novel:category")),
+                        "lastChapter": self._s(ctx, self._meta_from_soup(soup, "og:novel:latest_chapter_name")),
+                        "wordCount": "",
+                        "rank": 1,
+                    }
+                )
+                seen.add(detail_url)
+
+        # Shape 2: partial matches render ``div.list-book`` cards.
+        for card in soup.select("div.list-book"):
+            cover_link = card.select_one("a.list-book-cover[href]")
+            name_link = card.select_one("div.list-book-name > a[href]") or cover_link
+            if name_link is None:
+                continue
+            href = str(name_link.get("href", "") or "").strip()
             book_url = urljoin(self.base_url, href)
             if not href or book_url in seen:
                 continue
             seen.add(book_url)
-            title_row = title_link.find_parent("tr")
-            detail_row = title_row.find_next_sibling("tr") if title_row else None
-            container = detail_row or title_row or title_link
-            author_node = container.select_one("span.wd7 a")
-            cover_node = container.select_one("img[src]")
-            intro_node = container.select_one("span.wd9")
+            cover_node = card.select_one("a.list-book-cover img[src]")
+            intro_node = card.select_one("div.list-book-intro")
             items.append(
                 {
                     "sourceId": self.id,
-                    "name": self._s(ctx, title_link.get_text(" ", strip=True)),
-                    "author": self._s(ctx, author_node.get_text(" ", strip=True) if author_node else ""),
+                    "name": self._s(ctx, name_link.get_text(" ", strip=True)),
+                    # The list card carries no author; enrichment fills it.
+                    "author": "",
                     "bookUrl": book_url,
                     "coverUrl": urljoin(self.base_url, cover_node.get("src", "")) if cover_node else "",
                     "intro": self._s(ctx, intro_node.get_text(" ", strip=True) if intro_node else ""),
@@ -74,6 +104,12 @@ class Source:
                 }
             )
         return items
+
+    @staticmethod
+    def _meta_from_soup(soup: BeautifulSoup, property_name: str) -> str:
+        """Read one OpenGraph property straight from a parsed document."""
+        node = soup.select_one(f'meta[property="{property_name}"]')
+        return str(node.get("content", "") or "").strip() if node else ""
 
     async def detail(self, ctx, book_url: str) -> dict:
         """Read stable OpenGraph metadata and the full-catalog link."""

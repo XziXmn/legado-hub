@@ -18,3 +18,7 @@
 
 搜索和详情均返回 `tocUrl`、`lastChapter`、`bookStatus` 和整数 `chapterCount`。
 当前 fixture 为“已完结 / 110 章”，订阅 payload 必须与完整目录一致。
+
+## 2026-12-05 停用（换域/证书失效）
+
+`https://www.aiqu226.com` 证书 hostname mismatch，且站点重定向到 `https://dns.google/`（已停运）。

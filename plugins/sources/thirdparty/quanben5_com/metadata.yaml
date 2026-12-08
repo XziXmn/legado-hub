@@ -2,7 +2,7 @@ contractVersion: "1.0"
 id: quanben5_com
 name: 全本小说网
 author: Yunwei
-version: 0.1.1
+version: 0.1.2
 type: source
 domains:
   - quanben5.com

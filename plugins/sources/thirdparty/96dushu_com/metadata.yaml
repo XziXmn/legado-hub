@@ -2,7 +2,7 @@ contractVersion: "1.0"
 id: 96dushu_com
 name: 96读书
 author: Yunwei
-version: 0.1.6
+version: 0.1.7
 type: source
 domains:
   - 96dushu.com
@@ -13,7 +13,7 @@ capabilities:
   - detail
   - toc
   - chapter
-enabled: true
+enabled: false
 rateLimit:
   perHostConcurrency: 3
   minIntervalMs: 900

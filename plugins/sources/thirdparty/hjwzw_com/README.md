@@ -17,3 +17,7 @@ cd backend
 python scripts/validate_source_plugin.py --plugin ../plugins/sources/thirdparty/hjwzw_com
 python -m app.source_plugins.smoke ../plugins/sources/thirdparty/hjwzw_com --keyword "剑宗外门"
 ```
+
+## 2026-12-05 修复记录
+
+2026-12-05 修复：搜索页模板改版，原 `span.wd10 a[href^="/Book/"]` / `span.wd7` / `span.wd9` 全部 0 命中。已重写 `_parse_search` 同时支持两种形态：精确命中时服务端直接返回详情页（读 `og:novel:*`），模糊命中时解析 `div.list-book` 卡片；作者交由 `enrich_search_items_from_detail` 补全。实网体检 `search=1 toc=713 chars=3701`。

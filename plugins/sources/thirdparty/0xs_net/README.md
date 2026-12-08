@@ -23,3 +23,7 @@ Fixtures cover `search`, `detail`, `toc`, and `chapter` under `smoke/fixtures/`.
 cd backend
 ..\.venv\Scripts\python.exe scripts\validate_source_plugin.py --plugin ..\plugins\sources\thirdparty\0xs_net
 ```
+
+## 2026-12-05 停用（站点 502）
+
+`https://www.0xs.net` 直连与代理均返回 HTTP 502 Bad Gateway。

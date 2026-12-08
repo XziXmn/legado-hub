@@ -385,7 +385,64 @@ def test_source_map_refresh_ttl_and_missing_critical_source_conditions(tmp_path:
             "sourceMap": {
                 "summary": [],
                 "health": {
-                    "lastVerifiedAt": (fixed_now - timedelta(hours=1)).isoformat(),
+                    "lastVerifiedAt": (fixed_now - timedelta(minutes=10)).isoformat(),
+                    "status": "missing_critical_source",
+                    "missingCriticalSource": True,
+                },
+            },
+        },
+    )
+
+    should_refresh, reason = source_map_service.should_refresh("book-1", payload=payload)
+    assert should_refresh is False
+    assert reason == "missing_critical_source_cooling"
+
+    storage.atomic_write_json(
+        metadata_path,
+        {
+            **storage.build_shared_metadata(payload),
+            "sourceMap": {
+                "summary": [],
+                "health": {
+                    "lastVerifiedAt": (fixed_now - timedelta(minutes=40)).isoformat(),
+                    "status": "missing_critical_source",
+                    "missingCriticalSource": True,
+                },
+            },
+        },
+    )
+
+    should_refresh, reason = source_map_service.should_refresh("book-1", payload=payload)
+    assert should_refresh is True
+    assert reason == "missing_critical_source"
+
+    storage.atomic_write_json(
+        metadata_path,
+        {
+            **storage.build_shared_metadata(payload),
+            "sourceMap": {
+                "summary": [],
+                "health": {
+                    "lastVerifiedAt": (fixed_now - timedelta(minutes=5)).isoformat(),
+                    "status": "search_failed",
+                    "missingCriticalSource": False,
+                },
+            },
+        },
+    )
+
+    should_refresh, reason = source_map_service.should_refresh("book-1", payload=payload)
+    assert should_refresh is False
+    assert reason == "unhealthy_cooling"
+
+    storage.atomic_write_json(
+        metadata_path,
+        {
+            **storage.build_shared_metadata(payload),
+            "sourceMap": {
+                "summary": [],
+                "health": {
+                    "lastVerifiedAt": (fixed_now - timedelta(hours=2)).isoformat(),
                     "status": "search_failed",
                     "missingCriticalSource": False,
                 },
@@ -612,3 +669,127 @@ async def test_source_map_refresh_keeps_old_sources_as_stale_when_search_is_empt
     )
     statuses = {item["sourceId"]: item["status"] for item in source_refs["sourceMapRefs"]}
     assert statuses == {"official-src": "healthy", "mirror-src": "stale"}
+
+
+class KeywordScopeSearchCoordinator(FakeSearchCoordinator):
+    """Return different fixtures per keyword so the retry path can be asserted."""
+
+    def __init__(self, by_keyword: dict[str, list[dict]]):
+        super().__init__()
+        self.by_keyword = by_keyword
+
+    async def search_source_map_candidates(
+        self,
+        keyword: str,
+        *,
+        source_ids: list[str] | None = None,
+        limit: int | None = None,
+    ) -> list[dict]:
+        self.search_calls.append(
+            {
+                "keyword": keyword,
+                "source_ids": list(source_ids or []),
+                "limit": limit,
+            }
+        )
+        return list(self.by_keyword.get(keyword, []))
+
+
+@pytest.mark.asyncio
+async def test_source_map_refresh_retries_without_title_punctuation(tmp_path: Path):
+    db_path = tmp_path / "library.db"
+    storage = SharedBookStorage(tmp_path / "library")
+    payload = _insert_book(
+        db_path,
+        name="是谁让他重生的？！",
+        author="露水白霜",
+    )
+
+    from app.services.shared_book_source_map import SharedBookSourceMapService
+
+    coordinator = KeywordScopeSearchCoordinator(
+        {
+            "是谁让他重生的？！": [],
+            "是谁让他重生的": [
+                {
+                    "sourceId": "third-src",
+                    "sourceName": "千夜中文",
+                    "bookId": encode_book_id("third-src", "https://third.example/book/71001/"),
+                    "rawBookUrl": "https://third.example/book/71001/",
+                    "bookUrl": "https://third.example/book/71001/",
+                    "name": "是谁让他重生的？！",
+                    "author": "露水白霜",
+                    "score": 100,
+                    "lastChapter": "第183章 我还想再多活几年",
+                    "chapterCount": 185,
+                }
+            ],
+        }
+    )
+    service = SharedBookSourceMapService(
+        library_books=LibraryBooksService(db_path=db_path, shared_book_storage=storage),
+        search_coordinator=coordinator,
+        storage=storage,
+    )
+
+    result = await service.refresh_for_book("book-1", payload=payload, force=True)
+
+    assert [call["keyword"] for call in coordinator.search_calls] == [
+        "是谁让他重生的？！",
+        "是谁让他重生的",
+    ]
+    assert result["success"] is True
+    assert result["health"]["missingCriticalSource"] is False
+    assert result["health"]["status"] == "healthy"
+    refreshed_payload = LibraryBooksService(
+        db_path=db_path,
+        shared_book_storage=storage,
+    ).load_payload("book-1")
+    assert [item["sourceId"] for item in refreshed_payload["sources"]] == ["official-src", "third-src"]
+
+
+@pytest.mark.asyncio
+async def test_source_map_refresh_does_not_accept_unrelated_loose_title(tmp_path: Path):
+    db_path = tmp_path / "library.db"
+    storage = SharedBookStorage(tmp_path / "library")
+    payload = _insert_book(
+        db_path,
+        name="是谁让他重生的？！",
+        author="露水白霜",
+    )
+
+    from app.services.shared_book_source_map import SharedBookSourceMapService
+
+    coordinator = KeywordScopeSearchCoordinator(
+        {
+            "是谁让他重生的？！": [],
+            "是谁让他重生的": [
+                {
+                    "sourceId": "third-src",
+                    "sourceName": "某站",
+                    "bookId": encode_book_id("third-src", "https://third.example/book/1/"),
+                    "rawBookUrl": "https://third.example/book/1/",
+                    "bookUrl": "https://third.example/book/1/",
+                    "name": "谁让他修仙的！",
+                    "author": "露水白霜",
+                    "score": 100,
+                    "lastChapter": "第10章",
+                    "chapterCount": 10,
+                }
+            ],
+        }
+    )
+    service = SharedBookSourceMapService(
+        library_books=LibraryBooksService(db_path=db_path, shared_book_storage=storage),
+        search_coordinator=coordinator,
+        storage=storage,
+    )
+
+    result = await service.refresh_for_book("book-1", payload=payload, force=True)
+
+    assert result["health"]["missingCriticalSource"] is True
+    refreshed_payload = LibraryBooksService(
+        db_path=db_path,
+        shared_book_storage=storage,
+    ).load_payload("book-1")
+    assert [item["sourceId"] for item in refreshed_payload["sources"]] == ["official-src"]

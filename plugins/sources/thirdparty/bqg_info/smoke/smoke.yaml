@@ -1,0 +1,42 @@
+keyword: 庆余年
+fixtures:
+  # search() appends ?searchkey=<kw> through the fetcher's `params`; the fixture
+  # key is the bare URL the plugin hands to fetch_text().
+  search:
+    url: https://www.bqg.info/search/
+    file: search.html
+  detail:
+    url: https://www.bqg.info/book/169/
+    file: detail.html
+  toc:
+    # The catalog is inline on the book page, so detail and toc share one URL.
+    url: https://www.bqg.info/book/169/
+    file: toc.html
+  chapter:
+    url: https://www.bqg.info/read/169/447066.html
+    file: chapter.html
+extraFixtures:
+  # Same chapter, second page: a#linkNext keeps the same /read/169/447066 stem.
+  - url: https://www.bqg.info/read/169/447066_2.html
+    file: chapter_p2.html
+expect:
+  search:
+    minResults: 1
+    # The canonical book ranks last on the site; search() promotes the exact
+    # title match so the real 庆余年 is served first.
+    firstName: 庆余年
+  detail:
+    name: 庆余年
+    author: 猫腻
+    hasTocUrl: true
+  toc:
+    complete: true
+    expectedCount: 785
+    firstTitleContains: 楔子 一块黑布
+    lastTitleContains: 只为心中那朵小白花
+    requireUniqueChapterUrls: true
+    requireSequentialIndexes: true
+  chapter:
+    sampleIndex: 1
+    minContentLength: 1000
+    titleContains: 楔子

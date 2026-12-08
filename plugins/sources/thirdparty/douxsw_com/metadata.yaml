@@ -1,0 +1,40 @@
+contractVersion: "1.0"
+id: douxsw_com
+name: 抖音小说笔趣阁
+author: Yunwei
+version: 0.1.0
+type: source
+domains:
+  - m.douxsw.com
+  - douxsw.com
+  - images.douxsw.com
+baseUrls:
+  - https://m.douxsw.com
+capabilities:
+  - search
+  - detail
+  - toc
+  - chapter
+auth:
+  mode: none
+  # Keep this empty: the site sets `ss_search_delay=1` on every search response,
+  # and the host CookieStore persists cookie values without their expiry. A
+  # declared domain would therefore pin that marker forever and lock search out.
+  cookieDomains: []
+content:
+  access: free
+enabled: true
+rateLimit:
+  perHostConcurrency: 3
+  minIntervalMs: 300
+proxy:
+  mode: auto
+  required: false
+tags:
+  - html
+  - no-login
+sourceSeed:
+  type: manual
+  upstreamId: douxsw.com
+  upstreamFile: ""
+  upstreamCommit: ""

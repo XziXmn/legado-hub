@@ -3,7 +3,7 @@ id: shumilou_top
 name: 书迷楼
 displayName: 书迷楼（top）
 author: Yunwei
-version: 0.1.2
+version: 0.1.3
 type: source
 domains:
   - www.shumilou.top

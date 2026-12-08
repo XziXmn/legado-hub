@@ -1,0 +1,33 @@
+keyword: 庆余年
+fixtures:
+  search:
+    url: https://www.biquge7.xyz/search
+    file: search.html
+  detail:
+    url: https://www.biquge7.xyz/34891
+    file: detail.html
+  toc:
+    url: https://www.biquge7.xyz/34891
+    file: detail.html
+  chapter:
+    url: https://www.biquge7.xyz/34891/1
+    file: chapter.html
+expect:
+  search:
+    minResults: 1
+    firstName: 庆余年
+  detail:
+    name: 庆余年
+    author: 猫腻
+    hasTocUrl: true
+  toc:
+    complete: true
+    expectedCount: 781
+    firstTitleContains: 楔子 一块黑布
+    lastTitleContains: 后记
+    requireUniqueChapterUrls: true
+    requireSequentialIndexes: true
+  chapter:
+    sampleIndex: 1
+    minContentLength: 2000
+    titleContains: 楔子 一块黑布

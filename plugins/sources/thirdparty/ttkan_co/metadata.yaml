@@ -1,14 +1,16 @@
 contractVersion: "1.0"
 id: ttkan_co
-name: 天天看书网
+name: 天天看小说
 author: Yunwei
-version: 0.1.2
+version: 0.2.0
 type: source
 domains:
+  - www.ttkan.cc
+  - ttkan.cc
   - ttkan.co
   - static.ttkan.co
 baseUrls:
-  - https://www.ttkan.co
+  - https://www.ttkan.cc
 capabilities:
   - search
   - detail
@@ -16,8 +18,9 @@ capabilities:
   - chapter
 auth:
   mode: none
-  cookieDomains:
-    - ttkan.co
+  # Keep this empty: the host CookieStore persists cookie values without their
+  # expiry, so a declared domain would pin any server-side marker forever.
+  cookieDomains: []
 content:
   access: free
 enabled: true
@@ -25,14 +28,13 @@ rateLimit:
   perHostConcurrency: 6
   minIntervalMs: 600
 proxy:
-  mode: always
-  required: true
+  mode: never
+  required: false
 tags:
   - html
   - no-login
-  - amp
 sourceSeed:
   type: manual
-  upstreamId: ttkan.co
+  upstreamId: ttkan.cc
   upstreamFile: ""
   upstreamCommit: ""
