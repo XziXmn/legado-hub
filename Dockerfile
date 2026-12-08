@@ -23,10 +23,10 @@ ARG APP_UID=1000
 ARG APP_GID=1000
 
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN python -m pip install --no-cache-dir -r /app/backend/requirements.txt \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 gosu \
+    && python -m pip install --no-cache-dir -r /app/backend/requirements.txt \
     && python -m playwright install --with-deps chromium \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends gosu \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid ${APP_GID} legadohub \
     && useradd --uid ${APP_UID} --gid ${APP_GID} --create-home legadohub \
