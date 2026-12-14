@@ -46,7 +46,7 @@ Historical AI architecture documents remain reference material only. They do not
 
 The [post-0.4.7 roadmap](architecture/aggregation-evolution-roadmap.zh-CN.md) gives background collection and aggregation separate responsibilities. For active shared books, the host keeps approved third-party catalogs and chapter bodies in local storage, revisits incomplete chapters on a schedule even when their URLs and catalogs are unchanged, and queues affected chapters after a meaningful change. Aggregation uses committed local inputs only. A missing candidate leaves the current publication in place. Readers never trigger collection.
 
-The [replay and capacity study](architecture/aggregation-replay-study-2026-12-12.zh-CN.md) documents the evidence and limits of the estimates. This is the target design. Version 0.4.7 still fetches candidates during aggregation.
+The [replay and capacity study](architecture/aggregation-replay-study-2026-12-12.zh-CN.md) documents the evidence and limits of the estimates. Version 0.6.0 ships this split between continuous background collection and local-only aggregation.
 
 The [Reading search plan](architecture/reading-search-evolution-plan.zh-CN.md) prioritizes visible library books and verified local catalog entries while live third-party search continues. It covers author matches, stable paging, result freshness and isolation between readers and network lanes. Search must not start a subscription, chapter download or aggregation task.
 

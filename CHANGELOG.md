@@ -9,6 +9,23 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
+书源规则版本：`0.0.38`。持续采集与纯本地聚合架构落地，主源目录移位修复，速读谷书源升到 0.1.8。
+
+### 新增
+
+- **持续采集与纯本地聚合**（落实[演进路线图](docs/architecture/aggregation-evolution-roadmap.zh-CN.md) 0.4.8 → 0.6.0 六个阶段）：数据库 schema 升至 v16，新增 `source_collector` 按各站自己的目录持续采集与残章到期复查、`local_aggregator` 无网络输入纯本地聚合、`toc_matcher` 倒排目录匹配与 `public_catalog_index` 公开书目索引；聚合只消费已提交的本地版本，缺少证据时保留已有结果
+- **跨位置历史恢复与审计**：新增 `aggregation_audit` 只读盘点、`cross_position_locator` 跨位诊断，管理端 `CrossPositionRecoveryDialog` 确认后小批试写恢复；主源章身份校验、人工采纳章隔离与普通重建排除保护
+- **正文质量裁决与阅读搜索排序**：新增 `source_family` 来源家族计票、恰好三源时要求一致裁决、句序与段落等价加速；`reading_search_ranking` 四级匹配优先返回可见共享书与可信本地书目，搜索任务复用键补齐 `limit` 与模式
+- **运行治理**：受限跨书并行、搜索终态会话有界缓存与持久化重建、`source_capability_health` 能力级隔离与半开单试探、插件升级差异比对；前端 `book-polling` 活跃 5s / 稳态 60s 且页面隐藏暂停轮询
+
+### 修复
+
+- **主源目录位置冲突与移位章节读取**：修复主源目录增删导致的目录位置冲突，改为按精确 `readChapterId` 优先读取移位后的共享章节
+- **来源映射同步与回填**：共享书来源映射同步至 `aggregate_book_sources`，初始化时幂等回填存量书映射
+- **速读谷书源（`sudugu_org` 升至 `0.1.8`）**：修复旧域改写把 `sudugu.cc` 串到 `sudugu520.com` 导致的串书问题，改为按站点精确映射（`sudugu.org → sudugu520.com`、`sudugu.co → sudugu.cc`）；新增 `suduguu.com` 镜像回退、繁转简搜索、`sudugu.cc` 双模板解析、按标签精确翻页与正文净化，并修复搜索页状态行被误当作 `intro` 的问题
+
 ## [0.4.7] - 2026-12-08
 
 书源规则版本：`0.0.37`。书源生态扩充、后端聚合与搜索调度修复及构建兼容更新。
