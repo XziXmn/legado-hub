@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from app.config import DATA_DIR, DB_PATH
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 16
 
@@ -896,6 +902,234 @@ def _migrate_v13_to_v14(conn: sqlite3.Connection) -> None:
     )
 
 
+def _aggregate_book_sources_table_exists(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'aggregate_book_sources'"
+    ).fetchone()
+    return row is not None
+
+
+def _coerce_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def sync_book_sources_table(
+    conn: sqlite3.Connection,
+    *,
+    aggregate_book_id: str,
+    sources: list[dict[str, Any]] | None,
+    primary_source_id: str = "",
+    insert_only: bool = False,
+    now: str | None = None,
+) -> int:
+    """Mirror payload sources into ``aggregate_book_sources``.
+
+    The payload JSON (``aggregate_book_tasks.aggregate_payload_json``) is the
+    authoritative source list, while the collector, cross-position locator and
+    audit paths read ``aggregate_book_sources``. Every writer of the payload
+    must therefore call this helper, otherwise discovered third-party sources
+    stay invisible to those consumers.
+
+    The mapping row is shared state owned by the administrator for ``enabled``,
+    so this function never touches that column. A ``(source_id,
+    source_book_id)`` identity may only belong to a single book (partial unique
+    index), so a conflicting owner is skipped with a warning instead of raising.
+
+    ``insert_only`` keeps existing rows untouched and is used by the startup
+    backfill; it is idempotent by construction.
+    """
+    book_id = str(aggregate_book_id or "").strip()
+    if not book_id:
+        return 0
+    items = [item for item in (sources or []) if isinstance(item, dict)]
+    if not items:
+        return 0
+    if not _aggregate_book_sources_table_exists(conn):
+        return 0
+
+    stamp = now or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    primary = str(primary_source_id or "").strip()
+
+    existing: dict[tuple[str, str], tuple[str, int, int]] = {}
+    for row in conn.execute(
+        """
+        SELECT source_id, source_book_id, role, enabled, chapter_count
+        FROM aggregate_book_sources
+        WHERE aggregate_book_id = ?
+        """,
+        (book_id,),
+    ).fetchall():
+        existing[(str(row[0] or ""), str(row[1] or ""))] = (
+            str(row[2] or ""),
+            _coerce_int(row[3], 0),
+            _coerce_int(row[4], 0),
+        )
+
+    owners: dict[tuple[str, str], str] = {}
+    for row in conn.execute(
+        """
+        SELECT source_id, source_book_id, aggregate_book_id
+        FROM aggregate_book_sources
+        WHERE source_book_id <> ''
+        """
+    ).fetchall():
+        owners[(str(row[0] or ""), str(row[1] or ""))] = str(row[2] or "")
+
+    changed = 0
+    for item in items:
+        source_id = str(item.get("sourceId") or item.get("source_id") or "").strip()
+        source_book_id = str(
+            item.get("bookId")
+            or item.get("sourceBookId")
+            or item.get("source_book_id")
+            or ""
+        ).strip()
+        if not source_id or not source_book_id:
+            continue
+
+        identity = (source_id, source_book_id)
+        owner = owners.get(identity)
+        if owner and owner != book_id:
+            logger.warning(
+                "aggregate_book_sources identity %s/%s already belongs to %s; skipping %s",
+                source_id,
+                source_book_id,
+                owner,
+                book_id,
+            )
+            continue
+
+        desired_role = "primary" if primary and source_id == primary else "candidate"
+        source_name = str(
+            item.get("sourceName") or item.get("source_name") or source_id
+        )
+        book_url = str(
+            item.get("bookUrl")
+            or item.get("rawBookUrl")
+            or item.get("source_book_url")
+            or ""
+        )
+        score = _coerce_int(item.get("score"), 0)
+        chapter_count = max(
+            0,
+            _coerce_int(item.get("chapterCount") or item.get("chapter_count"), 0),
+        )
+        last_chapter = str(
+            item.get("lastChapter") or item.get("last_chapter_title") or ""
+        )
+
+        previous = existing.get(identity)
+        if previous is not None:
+            if insert_only:
+                continue
+            previous_role, _enabled, previous_count = previous
+            role = (
+                "primary"
+                if "primary" in {previous_role, desired_role}
+                else "candidate"
+            )
+            effective_count = chapter_count or previous_count
+            conn.execute(
+                """
+                UPDATE aggregate_book_sources
+                SET source_name = ?, source_book_url = ?, role = ?, score = ?,
+                    last_seen_at = ?, last_chapter_title = ?, chapter_count = ?,
+                    updated_at = ?
+                WHERE aggregate_book_id = ? AND source_id = ? AND source_book_id = ?
+                """,
+                (
+                    source_name,
+                    book_url,
+                    role,
+                    score,
+                    stamp,
+                    last_chapter,
+                    effective_count,
+                    stamp,
+                    book_id,
+                    source_id,
+                    source_book_id,
+                ),
+            )
+            existing[identity] = (role, _enabled, effective_count)
+        else:
+            conn.execute(
+                """
+                INSERT INTO aggregate_book_sources (
+                    aggregate_book_id, source_id, source_book_id, source_name, source_book_url,
+                    role, score, enabled, last_seen_at, last_chapter_title, chapter_count,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    book_id,
+                    source_id,
+                    source_book_id,
+                    source_name,
+                    book_url,
+                    desired_role,
+                    score,
+                    stamp,
+                    last_chapter,
+                    chapter_count,
+                    stamp,
+                    stamp,
+                ),
+            )
+            existing[identity] = (desired_role, 1, chapter_count)
+            owners[identity] = book_id
+        changed += 1
+    return changed
+
+
+def _backfill_book_sources_from_payload(conn: sqlite3.Connection) -> int:
+    """Insert mapping rows that predate the payload/mapping synchronisation."""
+    if not _aggregate_book_sources_table_exists(conn):
+        return 0
+    columns = _table_columns(conn, "aggregate_book_tasks")
+    if not {"aggregate_book_id", "aggregate_payload_json"}.issubset(columns):
+        return 0
+
+    primary_expr = "primary_source_id" if "primary_source_id" in columns else "''"
+    rows = conn.execute(
+        f"""
+        SELECT aggregate_book_id, {primary_expr}, aggregate_payload_json
+        FROM aggregate_book_tasks
+        WHERE COALESCE(aggregate_payload_json, '') <> ''
+        ORDER BY aggregate_book_id ASC
+        """
+    ).fetchall()
+
+    total = 0
+    for row in rows:
+        raw_payload = row[2]
+        if not isinstance(raw_payload, str) or not raw_payload.strip():
+            continue
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        sources = payload.get("sources")
+        if not isinstance(sources, list):
+            continue
+        primary = str(row[1] or payload.get("primarySourceId") or "").strip()
+        total += sync_book_sources_table(
+            conn,
+            aggregate_book_id=str(row[0] or ""),
+            sources=sources,
+            primary_source_id=primary,
+            insert_only=True,
+        )
+    if total:
+        logger.info("backfilled %s aggregate_book_sources rows from payloads", total)
+    return total
+
+
 def initialize_database(db_path: Path | None = None) -> str:
     path = db_path or DB_PATH
     ensure_data_dir()
@@ -914,6 +1148,7 @@ def initialize_database(db_path: Path | None = None) -> str:
         _ensure_users_schema(conn)
         _ensure_shared_library_schema(conn)
         _migrate_book_search_cache(conn)
+        _backfill_book_sources_from_payload(conn)
         if current_version < 12:
             _backfill_shared_book_creators(conn)
         if current_version < 13:

@@ -40,7 +40,7 @@ from app.source_plugins.id_codec import (
     encode_chapter_id,
 )
 from app.source_plugins.loader import PluginLoader
-from app.storage.db import initialize_database
+from app.storage.db import initialize_database, sync_book_sources_table
 
 SUSPECT_NON_BODY_TITLE_KEYWORDS = (
     "请假", "公告", "通知", "声明", "说明", "总结", "感言", "月票", "求票",
@@ -1231,6 +1231,13 @@ class LibraryBooksService:
                 WHERE aggregate_book_id = ?
                 """,
                 (json.dumps(payload, ensure_ascii=False), aggregate_book_id),
+            )
+            sync_book_sources_table(
+                conn,
+                aggregate_book_id=aggregate_book_id,
+                sources=payload["sources"],
+                primary_source_id=str(payload.get("primarySourceId", "") or ""),
+                insert_only=False,
             )
             conn.commit()
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -793,3 +794,225 @@ async def test_source_map_refresh_does_not_accept_unrelated_loose_title(tmp_path
         shared_book_storage=storage,
     ).load_payload("book-1")
     assert [item["sourceId"] for item in refreshed_payload["sources"]] == ["official-src"]
+
+
+@pytest.mark.asyncio
+async def test_source_map_refresh_syncs_discovered_sources_into_aggregate_book_sources(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "library.db"
+    storage = SharedBookStorage(tmp_path / "library")
+    _insert_book(db_path)
+
+    from app.services.shared_book_source_map import SharedBookSourceMapService
+
+    third_book_id = encode_book_id("third-src", "https://third.example/book/9")
+    third_source = {
+        "sourceId": "third-src",
+        "sourceName": "第三方源",
+        "bookId": third_book_id,
+        "rawBookUrl": "https://third.example/book/9",
+        "bookUrl": "https://third.example/book/9",
+        "tocUrl": "https://third.example/book/9/toc",
+        "name": "测试小说",
+        "author": "作者：作者甲",
+        "score": 155,
+        "lastChapter": "第101章",
+        "chapterCount": 101,
+        "status": "ongoing",
+    }
+
+    def build_service() -> SharedBookSourceMapService:
+        return SharedBookSourceMapService(
+            library_books=LibraryBooksService(db_path=db_path, shared_book_storage=storage),
+            search_coordinator=FakeSearchCoordinator([dict(third_source)]),
+            storage=storage,
+        )
+
+    def mapping_rows(book_id: str = "book-1") -> dict[tuple[str, str], dict]:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            return {
+                (str(row["source_id"] or ""), str(row["source_book_id"] or "")): dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM aggregate_book_sources WHERE aggregate_book_id = ?",
+                    (book_id,),
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+
+    await build_service().refresh_for_book("book-1", force=True)
+
+    identity = ("third-src", third_book_id)
+    rows = mapping_rows()
+    assert identity in rows
+    assert rows[identity]["role"] == "candidate"
+    assert int(rows[identity]["enabled"]) == 1
+    assert rows[identity]["chapter_count"] == 101
+    assert rows[identity]["last_chapter_title"] == "第101章"
+    official_rows = [row for (source_id, _), row in rows.items() if source_id == "official-src"]
+    assert official_rows
+    assert official_rows[0]["role"] == "primary"
+
+    disabled_conn = sqlite3.connect(db_path)
+    try:
+        disabled_conn.execute(
+            "UPDATE aggregate_book_sources SET enabled = 0 "
+            "WHERE aggregate_book_id = 'book-1' AND source_id = 'third-src'"
+        )
+        disabled_conn.commit()
+    finally:
+        disabled_conn.close()
+
+    await build_service().refresh_for_book("book-1", force=True)
+    assert int(mapping_rows()[identity]["enabled"]) == 0
+
+    _insert_book(db_path, aggregate_book_id="book-2", name="另一本小说", author="作者乙")
+    LibraryBooksService(db_path=db_path, shared_book_storage=storage).save_payload_sources(
+        "book-2",
+        [dict(third_source)],
+    )
+
+    assert mapping_rows("book-2") == {}
+    assert mapping_rows()[identity]["aggregate_book_id"] == "book-1"
+    assert int(mapping_rows()[identity]["enabled"]) == 0
+
+
+def test_initialize_database_backfills_missing_book_sources_from_payload_idempotently(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "library.db"
+    third_book_id = encode_book_id("third-src", "https://third.example/book/9")
+    disabled_book_id = encode_book_id("disabled-src", "https://disabled.example/book/7")
+    payload_sources = [
+        {
+            "sourceId": "official-src",
+            "sourceName": "官方源",
+            "bookId": "official-src:book-1",
+            "bookUrl": "https://official.example/book/1",
+            "score": 200,
+            "lastChapter": "第100章",
+            "chapterCount": 100,
+        },
+        {
+            "sourceId": "third-src",
+            "sourceName": "第三方源",
+            "bookId": third_book_id,
+            "bookUrl": "https://third.example/book/9",
+            "score": 155,
+            "lastChapter": "第101章",
+            "chapterCount": 101,
+        },
+        {
+            "sourceId": "disabled-src",
+            "sourceName": "已禁用源",
+            "bookId": disabled_book_id,
+            "bookUrl": "https://disabled.example/book/7",
+            "score": 80,
+            "lastChapter": "第98章",
+            "chapterCount": 98,
+        },
+    ]
+    _insert_book(db_path, payload_sources=payload_sources)
+
+    long_text = "少年抬头望向远山，心里默念着那句无人听懂的誓言。" * 20
+    assert len(long_text) >= 200
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO aggregate_book_sources (
+                aggregate_book_id, source_id, source_book_id, source_name, source_book_url,
+                role, score, enabled, last_seen_at, last_chapter_title, chapter_count,
+                created_at, updated_at
+            ) VALUES ('book-1', 'disabled-src', ?, '已禁用源', 'https://disabled.example/book/7',
+                      'candidate', 80, 0, datetime('now'), '第98章', 98, datetime('now'), datetime('now'))
+            """,
+            (disabled_book_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO aggregate_chapter_tasks (
+                chapter_id, aggregate_book_id, source_chapter_id, chapter_index, title,
+                status, content_length, source_word_count, preview_only
+            ) VALUES ('ch-5', 'book-1', 'sc-5', 5, '第5章', 'done', ?, ?, 0)
+            """,
+            (len(long_text), len(long_text)),
+        )
+        for source_id, source_book_id in (
+            ("third-src", third_book_id),
+            ("disabled-src", disabled_book_id),
+        ):
+            conn.execute(
+                """
+                INSERT INTO aggregate_source_snapshots (
+                    aggregate_book_id, chapter_index, source_id, source_book_id,
+                    source_chapter_id, title, raw_content, clean_content, content_hash,
+                    word_count, classification
+                ) VALUES ('book-1', 5, ?, ?, ?, '第5章', ?, ?, ?, ?, 'candidate')
+                """,
+                (
+                    source_id,
+                    source_book_id,
+                    f"{source_id}-chapter-5",
+                    long_text,
+                    long_text,
+                    f"hash-{source_id}",
+                    len(long_text),
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    from app.services.cross_position_locator import diagnose_book_cross_position
+
+    before = diagnose_book_cross_position(db_path=db_path, aggregate_book_id="book-1")
+    assert before["readOnly"] is True
+    assert before["summary"]["thirdPartySnapshotsScanned"] == 2
+    assert before["summary"]["thirdPartySnapshotsEligible"] == 0
+
+    initialize_database(db_path)
+
+    def mapping_rows() -> dict[tuple[str, str], dict]:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            return {
+                (str(row["source_id"] or ""), str(row["source_book_id"] or "")): dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM aggregate_book_sources WHERE aggregate_book_id = 'book-1'"
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+
+    first = mapping_rows()
+    assert set(first) == {
+        ("official-src", "official-src:book-1"),
+        ("third-src", third_book_id),
+        ("disabled-src", disabled_book_id),
+    }
+    assert first[("official-src", "official-src:book-1")]["role"] == "primary"
+    assert int(first[("official-src", "official-src:book-1")]["enabled"]) == 1
+    assert first[("third-src", third_book_id)]["role"] == "candidate"
+    assert int(first[("third-src", third_book_id)]["enabled"]) == 1
+    assert first[("third-src", third_book_id)]["chapter_count"] == 101
+    assert first[("third-src", third_book_id)]["last_chapter_title"] == "第101章"
+    assert int(first[("disabled-src", disabled_book_id)]["enabled"]) == 0
+    assert first[("disabled-src", disabled_book_id)]["last_chapter_title"] == "第98章"
+
+    initialize_database(db_path)
+    second = mapping_rows()
+    assert set(second) == set(first)
+    for key, row in first.items():
+        assert second[key]["enabled"] == row["enabled"]
+        assert second[key]["role"] == row["role"]
+        assert second[key]["chapter_count"] == row["chapter_count"]
+
+    after = diagnose_book_cross_position(db_path=db_path, aggregate_book_id="book-1")
+    assert after["summary"]["thirdPartySnapshotsScanned"] == 2
+    assert after["summary"]["thirdPartySnapshotsEligible"] == 1
