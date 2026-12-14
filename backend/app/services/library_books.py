@@ -2292,17 +2292,22 @@ class LibraryBooksService:
             book=book,
         )
         payload_index = int(payload.get("index", 0) or 0)
+        # Match by exact readChapterId first: after a TOC position reconcile
+        # shifts a row's chapter_index without rewriting its primary key
+        # chapter_id, the index embedded inside chapter_id still carries the
+        # pre-reconcile position while readChapterId uniquely identifies the
+        # moved chapter.
         target = next(
-            (
-                item
-                for item in records
-                if int(item.get("chapterIndex", 0) or 0) == payload_index
-            ),
+            (item for item in records if item.get("readChapterId") == chapter_id),
             None,
         )
         if target is None:
             target = next(
-                (item for item in records if item.get("readChapterId") == chapter_id),
+                (
+                    item
+                    for item in records
+                    if int(item.get("chapterIndex", 0) or 0) == payload_index
+                ),
                 None,
             )
         if not target or not target.get("hasContent"):

@@ -6196,3 +6196,148 @@ def test_reconcile_toc_positions_resolves_deleted_notice_and_shifted_chapters_wi
     assert stable["ok"] is True
     assert stable["applied"] is False
     assert stable["reason"] == "already_aligned"
+
+
+def test_read_shared_chapter_resolves_moved_virtual_chapter_id_without_hitting_neighbor(
+    tmp_path,
+):
+    """A reconciled position must not break the reader's own chapter id.
+
+    ``chapter_id`` embeds the index it was created with, and
+    ``reconcile_toc_positions`` only rewrites ``chapter_index`` (the primary key
+    stays stable so bindings do not cascade). Reading therefore has to match the
+    exact ``readChapterId`` first; matching on the embedded index picked up the
+    chapter that had just moved into the old slot.
+    """
+    from app.services.aggregate_virtual_source import VIRTUAL_SOURCE_ID
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:reconcile-read"
+    _insert_book(db_path, book_id)
+    processor = AggregateProcessor(db_path)
+    storage = SharedBookStorage(root=db_path.parent / "library")
+    book_dir = storage.shared_book_dir(book_name="测试书", author="作者")
+    (book_dir / "chapters").mkdir(parents=True, exist_ok=True)
+
+    rows = [
+        ("ch1", 1, "official_src:ch1", "第一章 起风", "第一章独有正文。" * 40),
+        ("notice2", 2, "official_src:notice2", "请个假", ""),
+        ("ch3", 3, "official_src:ch3", "第二章 大帝之资", "第二章独有正文。" * 40),
+        ("ch4", 4, "official_src:ch4", "第三章 有病", "第三章独有正文。" * 40),
+        ("ch5", 4, "official_src:ch5", "第四章 有狗", "第四章独有正文。" * 40),
+    ]
+    virtual_ids: dict[str, str] = {}
+    with sqlite3.connect(db_path) as conn:
+        for suffix, index, source_chapter_id, title, body in rows:
+            chapter_id = encode_chapter_id(
+                VIRTUAL_SOURCE_ID,
+                make_aggregate_chapter_url(
+                    book_id, source_chapter_id, title=title, index=index
+                ),
+            )
+            virtual_ids[suffix] = chapter_id
+            file_name = f"chapters/idx{index}-{suffix}.md"
+            path = book_dir / file_name
+            path.write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
+            conn.execute(
+                """
+                INSERT INTO aggregate_chapter_tasks
+                    (chapter_id, aggregate_book_id, source_chapter_id,
+                     chapter_index, title, status, preview_only, content_length,
+                     source_word_count, manual_supplement, content_file_path,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'fallback', 1, ?, ?, 0, ?,
+                        datetime('now'), datetime('now'))
+                """,
+                (
+                    chapter_id,
+                    book_id,
+                    source_chapter_id,
+                    index,
+                    title,
+                    len(body),
+                    3200 if body else 0,
+                    str(path),
+                ),
+            )
+        conn.commit()
+
+    storage.atomic_write_json(
+        storage.chapter_index_path(book_name="测试书", author="作者"),
+        {
+            "schemaVersion": 2,
+            "bookId": book_id,
+            "chapters": [
+                {
+                    "index": 1,
+                    "title": "第一章 起风",
+                    "file": "chapters/idx1-ch1.md",
+                    "sourceChapterId": "official_src:ch1",
+                    "status": "preview",
+                },
+                {
+                    "index": 3,
+                    "title": "第二章 大帝之资",
+                    "file": "chapters/idx3-ch3.md",
+                    "sourceChapterId": "official_src:ch3",
+                    "status": "preview",
+                },
+                {
+                    "index": 4,
+                    "title": "第四章 有狗",
+                    "file": "chapters/idx4-ch5.md",
+                    "sourceChapterId": "official_src:ch5",
+                    "status": "preview",
+                },
+            ],
+        },
+    )
+
+    official = [
+        {"chapterId": "official_src:ch1", "title": "第一章 起风"},
+        {"chapterId": "official_src:ch3", "title": "第二章 大帝之资"},
+        {"chapterId": "official_src:ch4", "title": "第三章 有病"},
+        {"chapterId": "official_src:ch5", "title": "第四章 有狗"},
+        {"chapterId": "official_src:ch6", "title": "第五章 畜生们"},
+    ]
+    applied = processor.reconcile_toc_positions(book_id, official, apply=True)
+    assert applied["ok"] is True
+    assert applied["applied"] is True
+    assert {(item["fromIndex"], item["toIndex"]) for item in applied["moves"]} == {
+        (3, 2),
+        (4, 3),
+    }
+
+    library = LibraryBooksService(db_path=db_path, shared_book_storage=storage)
+    _book, _book_dir, records = library._shared_chapter_catalog(book_id)
+    by_title = {str(item.get("title") or ""): item for item in records}
+
+    moved = {
+        # title -> (chapter_id suffix, new index, unique body marker)
+        "第二章 大帝之资": ("ch3", 2, "第二章独有正文。"),
+        "第三章 有病": ("ch4", 3, "第三章独有正文。"),
+        "第四章 有狗": ("ch5", 4, "第四章独有正文。"),
+    }
+    for title, (suffix, expected_index, marker) in moved.items():
+        record = by_title[title]
+        assert int(record["chapterIndex"]) == expected_index
+        read_id = str(record["readChapterId"])
+        # The id still embeds the pre-reconcile index on purpose.
+        assert read_id == virtual_ids[suffix]
+        chapter = library.read_shared_chapter(read_id, published_only=False)
+        assert chapter is not None, f"{title} became unreadable after reconcile"
+        assert chapter["title"] == title
+        assert marker in str(chapter.get("content") or "")
+
+    # The deleted notice is gone and no positive-word chapter was dropped.
+    assert "请个假" not in by_title
+    assert int(by_title["第一章 起风"]["chapterIndex"]) == 1
+
+    # A forged id that only matches by position must still be rejected.
+    forged = encode_chapter_id(
+        VIRTUAL_SOURCE_ID,
+        make_aggregate_chapter_url(
+            book_id, "official_src:forged", title="伪造章节", index=2
+        ),
+    )
+    assert library.read_shared_chapter(forged, published_only=False) is None
