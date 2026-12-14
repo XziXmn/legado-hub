@@ -77,6 +77,7 @@ class SharedBookScheduler:
         enable_process_logging: bool = True,
         source_collector: SourceCollector | None = None,
         max_book_concurrency: int | None = None,
+        enable_continuous_collection: bool = False,
     ):
         self.processor = processor or AggregateProcessor()
         self.lock_service = lock_service or SharedBookLockService()
@@ -86,6 +87,11 @@ class SharedBookScheduler:
             db_path=getattr(self.processor, "db_path", None)
         )
         self.enable_process_logging = bool(enable_process_logging)
+        # Continuous collection is opt-in so a test or a read-only deployment
+        # never opens upstream requests from the periodic loop; the production
+        # entrypoint in ``app.main`` turns it on explicitly.
+        self.enable_continuous_collection = bool(enable_continuous_collection)
+        self._collection_book_cursor = 0
         self.recovery_limit = int(recovery_limit)
         self.periodic_limit = int(periodic_limit)
         self.recovery_scanner = recovery_scanner or self._default_recovery_scanner
@@ -755,6 +761,28 @@ class SharedBookScheduler:
                 except Exception:
                     logger.warning("Shared-book scheduler periodic pass failed", exc_info=True)
 
+                if self.enable_continuous_collection and not stop_event.is_set():
+                    try:
+                        collected = await self.run_continuous_collection_pass()
+                        if (
+                            collected.get("catalogsSynced", 0) > 0
+                            or collected.get("chaptersCollected", 0) > 0
+                            or collected.get("targetsApplied", 0) > 0
+                        ):
+                            logger.info(
+                                "Shared-book continuous collection: books=%d catalogs=%d chapters=%d linked=%d applied=%d",
+                                collected.get("processedBooks", 0),
+                                collected.get("catalogsSynced", 0),
+                                collected.get("chaptersCollected", 0),
+                                collected.get("versionsLinked", 0),
+                                collected.get("targetsApplied", 0),
+                            )
+                    except Exception:
+                        logger.warning(
+                            "Shared-book continuous collection pass failed",
+                            exc_info=True,
+                        )
+
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
                 except asyncio.TimeoutError:
@@ -1071,7 +1099,13 @@ class SharedBookScheduler:
             if not raw_url:
                 return {"error": "missing_chapter_url"}
             catalog = BookCatalog()
-            payload = await catalog.chapter(encode_chapter_id(source_id, raw_url))
+            try:
+                payload = await asyncio.wait_for(
+                    catalog.chapter(encode_chapter_id(source_id, raw_url)),
+                    timeout=35.0,
+                )
+            except asyncio.TimeoutError:
+                return {"error": "chapter_fetch_timeout"}
             data = payload if isinstance(payload, dict) else {}
             debug = data.get("debug") if isinstance(data.get("debug"), dict) else {}
             return {
@@ -1085,6 +1119,300 @@ class SharedBookScheduler:
             }
 
         return fetch
+
+    def _default_source_toc_fetcher(self):
+        """Fetch one plain source catalog for the continuous collector.
+
+        This is deliberately separate from ``_collector_targets``: the loop
+        needs a cheap, cached-friendly catalog read, while the compatibility
+        entrypoint ``collect_due_sources`` keeps accepting an injected fetcher.
+        """
+
+        async def fetch(source_id: str, source_book_id: str) -> dict[str, Any]:
+            from app.services.book_catalog import BookCatalog
+
+            target = str(source_book_id or "").strip()
+            if not target:
+                return {"chapters": [], "error": "missing_source_book_id"}
+            try:
+                payload = await asyncio.wait_for(
+                    BookCatalog().toc(target), timeout=45.0
+                )
+            except asyncio.TimeoutError:
+                return {"chapters": [], "error": "toc_fetch_timeout"}
+            except Exception as exc:  # noqa: BLE001 - feeds catalog backoff
+                return {"chapters": [], "error": str(exc) or "toc_fetch_failed"}
+            data = payload if isinstance(payload, dict) else {}
+            chapters = data.get("chapters")
+            debug = data.get("debug") if isinstance(data.get("debug"), dict) else {}
+            return {
+                "chapters": chapters if isinstance(chapters, list) else [],
+                "liveObserved": not bool(
+                    debug.get("cacheHit") or data.get("cached") or data.get("stale")
+                ),
+                "error": str(debug.get("error") or data.get("error") or ""),
+            }
+
+        return fetch
+
+    def _continuous_collection_targets(
+        self, aggregate_book_id: str
+    ) -> list[tuple[str, str]]:
+        """Enabled third-party sources; the primary/official mirror is skipped.
+
+        Re-reading the primary source here would duplicate the official update
+        path, and an official plugin is already covered by the aggregator.
+        """
+        import sqlite3
+
+        from app.storage.db import ensure_database_initialized
+
+        db_path = self.processor.db_path
+        ensure_database_initialized(db_path)
+        with sqlite3.connect(db_path) as conn:
+            book = conn.execute(
+                """
+                SELECT primary_source_id FROM aggregate_book_tasks
+                WHERE aggregate_book_id = ?
+                """,
+                (aggregate_book_id,),
+            ).fetchone()
+            primary_source_id = str((book or [""])[0] or "").strip()
+            rows = conn.execute(
+                """
+                SELECT source_id, source_book_id, role
+                FROM aggregate_book_sources
+                WHERE aggregate_book_id = ? AND enabled = 1
+                ORDER BY CASE role WHEN 'primary' THEN 0 ELSE 1 END, source_id ASC
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+        targets: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for source_id, source_book_id, role in rows:
+            sid = str(source_id or "").strip()
+            if not sid or sid == primary_source_id:
+                continue
+            if str(role or "").strip().lower() == "primary":
+                continue
+            if sid.startswith("qidian_com_"):
+                continue
+            key = (sid, str(source_book_id or "").strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            targets.append(key)
+        return targets
+
+    def _select_collection_books(
+        self, *, book_ids: list[str] | None, limit_books: int
+    ) -> list[str]:
+        requested = [str(item or "").strip() for item in (book_ids or [])]
+        ordered = list(dict.fromkeys([item for item in requested if item]))
+        if ordered:
+            return ordered
+        import sqlite3
+
+        from app.storage.db import ensure_database_initialized
+
+        db_path = self.processor.db_path
+        ensure_database_initialized(db_path)
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT aggregate_book_id FROM aggregate_book_tasks
+                WHERE status = 'active'
+                ORDER BY aggregate_book_id ASC
+                """
+            ).fetchall()
+        active = [str(row[0] or "") for row in rows if str(row[0] or "")]
+        if not active:
+            return []
+        take = max(1, min(int(limit_books or 1), len(active)))
+        start = self._collection_book_cursor % len(active)
+        selected = [active[(start + offset) % len(active)] for offset in range(take)]
+        self._collection_book_cursor = (start + take) % len(active)
+        return selected
+
+    async def run_continuous_collection_pass(
+        self,
+        *,
+        book_ids: list[str] | None = None,
+        limit_books: int = 3,
+        per_source_limit: int = 6,
+        catalog_check_minutes: int = 360,
+        force_catalog_sync: bool = False,
+        review_budget_30m: int | None = None,
+        review_budget_daily: int | None = None,
+        fetch_toc: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+        fetch_chapter: Callable[
+            [str], Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+        ]
+        | None = None,
+    ) -> dict[str, Any]:
+        """One end-to-end collection pass that also publishes what it found.
+
+        Catalog sync, chapter capture and version-to-target linking were each
+        already implemented but nothing called them from the scheduler, which is
+        why the collector tables stayed empty in production. This pass runs all
+        four steps under the book lease and then hands the new versions to the
+        local aggregator, so a preview chapter can become full text without a
+        manual script.
+        """
+        selected = self._select_collection_books(
+            book_ids=book_ids, limit_books=limit_books
+        )
+        toc_fetcher = fetch_toc or self._default_source_toc_fetcher()
+        wanted_chapter_fetcher = fetch_chapter
+        budget_kwargs: dict[str, Any] = {}
+        if review_budget_30m is not None:
+            budget_kwargs["budget_30m"] = int(review_budget_30m)
+        if review_budget_daily is not None:
+            budget_kwargs["budget_daily"] = int(review_budget_daily)
+
+        books_report: list[dict[str, Any]] = []
+        totals = {
+            "catalogsSynced": 0,
+            "chaptersCollected": 0,
+            "versionsLinked": 0,
+            "targetsReviewed": 0,
+            "targetsApplied": 0,
+        }
+        for book_id in selected:
+            lease = self.lock_service.acquire(aggregate_book_id=book_id)
+            if lease is None:
+                books_report.append(
+                    {"bookId": book_id, "skipped": True, "reason": "lock_busy"}
+                )
+                continue
+            renewal_stop = asyncio.Event()
+            owner_task = asyncio.current_task()
+            renewal_task = asyncio.create_task(
+                self._renew_lease_until_stopped(
+                    lease, renewal_stop, owner_task=owner_task
+                )
+            )
+            try:
+                entry: dict[str, Any] = {
+                    "bookId": book_id,
+                    "skipped": False,
+                    "reason": "",
+                    "catalogsSynced": 0,
+                    "catalogFailures": 0,
+                    "chaptersCollected": 0,
+                    "chaptersFailed": 0,
+                    "versionsLinked": 0,
+                    "targetsReviewed": 0,
+                    "targetsApplied": 0,
+                    "sources": [],
+                }
+                targets = self._continuous_collection_targets(book_id)
+                for source_id, source_book_id in targets:
+                    catalog_result = await self.source_collector.sync_catalog_if_due(
+                        aggregate_book_id=book_id,
+                        source_id=source_id,
+                        source_book_id=source_book_id,
+                        fetch_toc=toc_fetcher,
+                        catalog_check_minutes=catalog_check_minutes,
+                        force=force_catalog_sync,
+                    )
+                    if not catalog_result.get("skipped") and catalog_result.get("ok"):
+                        entry["catalogsSynced"] += 1
+                    elif not catalog_result.get("skipped"):
+                        entry["catalogFailures"] += 1
+                    chapter_fetcher = (
+                        wanted_chapter_fetcher(source_id)
+                        if callable(wanted_chapter_fetcher)
+                        else self._default_source_chapter_fetcher(source_id)
+                    )
+                    collect_result = await self.source_collector.collect_due(
+                        aggregate_book_id=book_id,
+                        source_id=source_id,
+                        source_book_id=source_book_id,
+                        fetch_chapter=chapter_fetcher,
+                        limit=per_source_limit,
+                        prioritize_unresolved=True,
+                    )
+                    entry["chaptersCollected"] += int(
+                        collect_result.get("collected", 0) or 0
+                    )
+                    entry["chaptersFailed"] += int(
+                        collect_result.get("failed", 0) or 0
+                    )
+                    entry["sources"].append(
+                        {
+                            "sourceId": source_id,
+                            "sourceBookId": source_book_id,
+                            "catalog": catalog_result,
+                            "collect": collect_result,
+                        }
+                    )
+
+                link_result = self.source_collector.link_collected_versions_to_targets(
+                    book_id
+                )
+                linked = int(link_result.get("linked", 0) or 0)
+                entry["versionsLinked"] = linked
+
+                if entry["chaptersCollected"] > 0 or linked > 0 or self._has_pending_bindings(book_id):
+                    from app.services.local_aggregator import LocalAggregator
+
+                    aggregator = LocalAggregator(self.processor)
+                    review = await aggregator.run_historical_review_batch(
+                        book_id,
+                        apply_publish=True,
+                        use_versioned_publication=False,
+                        lease=lease,
+                        **budget_kwargs,
+                    )
+                    entry["targetsReviewed"] = int(
+                        review.get("reviewedCount", 0) or 0
+                    )
+                    entry["targetsApplied"] = int(review.get("appliedCount", 0) or 0)
+                    entry["reviewStoppedReason"] = str(
+                        review.get("stoppedReason") or ""
+                    )
+                totals["catalogsSynced"] += entry["catalogsSynced"]
+                totals["chaptersCollected"] += entry["chaptersCollected"]
+                totals["versionsLinked"] += entry["versionsLinked"]
+                totals["targetsReviewed"] += entry["targetsReviewed"]
+                totals["targetsApplied"] += entry["targetsApplied"]
+                books_report.append(entry)
+            finally:
+                renewal_stop.set()
+                try:
+                    await renewal_task
+                except asyncio.CancelledError:
+                    pass
+                lease.release()
+
+        return {
+            "processedBooks": sum(
+                1 for item in books_report if not item.get("skipped")
+            ),
+            **totals,
+            "books": books_report,
+        }
+
+    def _has_pending_bindings(self, aggregate_book_id: str) -> bool:
+        import sqlite3
+
+        from app.storage.db import ensure_database_initialized
+
+        db_path = self.processor.db_path
+        ensure_database_initialized(db_path)
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM target_chapter_bindings
+                WHERE aggregate_book_id = ? AND source_id <> '__local__'
+                  AND COALESCE(pending_generation, 0)
+                      > COALESCE(processed_generation, 0)
+                LIMIT 1
+                """,
+                (aggregate_book_id,),
+            ).fetchone()
+        return row is not None
 
     async def run_source_map_refresh_now(
         self,

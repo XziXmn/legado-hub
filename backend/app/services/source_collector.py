@@ -42,6 +42,8 @@ COMPLETION_REVIEW_MAX_DAYS = 7
 HISTORY_INVENTORY_MATCH_BASIS = "history_inventory"
 HISTORY_INVENTORY_SOURCE_ID = "__local__"
 HISTORY_INVENTORY_POLICY_VERSION = "history-inventory-v1"
+COLLECTOR_LINK_MATCH_BASIS = "collector_catalog_match"
+COLLECTOR_LINK_POLICY_VERSION = "collector-link-v1"
 
 SYNC_STATUS_IDLE = "idle"
 SYNC_STATUS_RUNNING = "running"
@@ -68,6 +70,13 @@ _ERROR_PAGE_MARKERS = (
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _toc_ordinal_from_title(title: str) -> int | None:
+    """Ordinal extractor shared with the production TOC matcher."""
+    from app.services.toc_matcher import chapter_ordinal_from_title
+
+    return chapter_ordinal_from_title(title)
 
 
 def _format_time(value: datetime) -> str:
@@ -724,23 +733,30 @@ class SourceCollector:
             stored = 0
             unverified = 0
             for order, chapter in enumerate(items, start=1):
-                raw_id = str(
-                    chapter.get("chapterId")
-                    or chapter.get("sourceChapterId")
+                # A plugin catalog exposes the raw chapter URL as
+                # ``rawChapterUrl``; ``chapterUrl`` has already been rewritten
+                # to an ``/api/legado/chapter/...`` link by the catalog layer and
+                # is therefore the wrong fetch target.
+                raw_url = str(
+                    chapter.get("rawChapterUrl")
+                    or chapter.get("chapterUrl")
                     or chapter.get("url")
                     or ""
                 ).strip()
-                raw_url = str(
-                    chapter.get("chapterUrl") or chapter.get("url") or ""
+                raw_id = str(
+                    chapter.get("chapterId")
+                    or chapter.get("sourceChapterId")
+                    or ""
                 ).strip()
-                stable = bool(raw_id and raw_url)
+                if not raw_id and raw_url:
+                    from app.source_plugins.id_codec import encode_chapter_id
+
+                    raw_id = encode_chapter_id(source_id, raw_url)
                 if not raw_id:
-                    unverified += 1
                     raw_id = f"unverified:{order}"
+                stable = bool(raw_url) and not raw_id.startswith("unverified:")
                 if not stable:
-                    unverified += stable is False and bool(raw_id) and raw_id.startswith(
-                        "unverified:"
-                    )
+                    unverified += 1
                 conn.execute(
                     """
                     INSERT INTO source_catalog_entries
@@ -832,6 +848,109 @@ class SourceCollector:
     # Chapter collection
     # ------------------------------------------------------------------
 
+    async def sync_catalog_if_due(
+        self,
+        *,
+        aggregate_book_id: str,
+        source_id: str,
+        source_book_id: str,
+        fetch_toc: Callable[[str, str], Awaitable[dict[str, Any]]],
+        catalog_check_minutes: int = 360,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Refresh one source catalog only when its own deadline has passed.
+
+        The guards run before ``fetch_toc`` so a paused book, a disabled source
+        or a re-pointed identity issues no request at all. ``fetch_toc``
+        receives ``(source_id, source_book_id)`` and returns
+        ``{"chapters": [...], "liveObserved": bool, "error": str}``.
+        """
+        current = now or _utc_now()
+        interval = max(1, int(catalog_check_minutes or 360))
+        with self._conn() as conn:
+            blocked, _name, _author = self._book_guard(
+                conn, aggregate_book_id, now=current
+            )
+            if blocked:
+                return {"ok": False, "skipped": True, "reason": blocked}
+            guard = self._source_guard(
+                conn,
+                aggregate_book_id=aggregate_book_id,
+                source_id=source_id,
+                source_book_id=source_book_id,
+            )
+            if guard:
+                return {"ok": False, "skipped": True, "reason": guard}
+            state = self._load_sync_state(
+                conn,
+                aggregate_book_id=aggregate_book_id,
+                source_id=source_id,
+                source_book_id=source_book_id,
+            )
+            conn.commit()
+        next_check = _parse_time(state.get("nextCatalogCheckAt", ""))
+        if not force and int(state.get("catalogVersion") or 0) > 0 and next_check is not None:
+            if next_check > current:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "catalog_fresh",
+                    "nextCatalogCheckAt": state.get("nextCatalogCheckAt", ""),
+                }
+
+        try:
+            response = await fetch_toc(source_id, source_book_id)
+        except Exception as exc:  # noqa: BLE001 - recorded as a sync error
+            response = {"chapters": [], "error": str(exc)}
+        payload = response if isinstance(response, dict) else {}
+        chapters = [
+            chapter
+            for chapter in (payload.get("chapters") or [])
+            if isinstance(chapter, dict)
+        ]
+        error = str(payload.get("error") or "").strip()
+        if chapters and not error:
+            synced = self.sync_catalog(
+                aggregate_book_id=aggregate_book_id,
+                source_id=source_id,
+                source_book_id=source_book_id,
+                chapters=chapters,
+                catalog_check_minutes=interval,
+                live_observed=bool(payload.get("liveObserved", True)),
+                now=current,
+            )
+            return {**synced, "skipped": False}
+
+        reason = error or "empty_catalog"
+        stamp = _format_time(current)
+        retry_minutes = min(interval, 60)
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE source_sync_states
+                SET last_attempt_at = ?, next_catalog_check_at = ?,
+                    status = 'error', last_error = ?, updated_at = ?
+                WHERE aggregate_book_id = ? AND source_id = ? AND source_book_id = ?
+                """,
+                (
+                    stamp,
+                    _format_time(current + timedelta(minutes=retry_minutes)),
+                    reason,
+                    stamp,
+                    aggregate_book_id,
+                    source_id,
+                    source_book_id,
+                ),
+            )
+            conn.commit()
+        return {
+            "ok": False,
+            "skipped": False,
+            "reason": reason,
+            "catalogCheckMinutes": retry_minutes,
+        }
+
     def due_entries(
         self,
         *,
@@ -840,9 +959,20 @@ class SourceCollector:
         source_book_id: str,
         limit: int = 8,
         now: datetime | None = None,
+        prioritize_unresolved: bool = False,
     ) -> list[dict[str, Any]]:
+        """Return the source entries the collector may fetch now.
+
+        ``prioritize_unresolved=False`` keeps the historical ordering
+        (``collect_status`` then ``raw_order ASC``). ``True`` first spends the
+        window on catalog rows that match a still-unresolved target chapter of
+        the book, newest gap first, because a long standing book otherwise
+        drains its whole budget on the first few hundred rows and the tail gap
+        is never reached.
+        """
         current = now or _utc_now()
         stamp = _format_time(current)
+        limit_value = max(1, int(limit))
         with self._conn() as conn:
             rows = conn.execute(
                 """
@@ -863,10 +993,20 @@ class SourceCollector:
                         ELSE 3
                     END,
                     raw_order ASC
-                LIMIT ?
                 """,
-                (aggregate_book_id, source_id, source_book_id, stamp, max(1, int(limit))),
+                (aggregate_book_id, source_id, source_book_id, stamp),
             ).fetchall()
+            if prioritize_unresolved:
+                rows = self._prioritize_due_rows(
+                    conn,
+                    aggregate_book_id=aggregate_book_id,
+                    source_id=source_id,
+                    source_book_id=source_book_id,
+                    rows=rows,
+                    limit=limit_value,
+                )
+            else:
+                rows = rows[:limit_value]
         return [
             {
                 "sourceChapterId": str(row[0] or ""),
@@ -881,6 +1021,118 @@ class SourceCollector:
             for row in rows
         ]
 
+    def _prioritize_due_rows(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        aggregate_book_id: str,
+        source_id: str,
+        source_book_id: str,
+        rows: list[tuple[Any, ...]],
+        limit: int,
+    ) -> list[tuple[Any, ...]]:
+        """Put catalog rows that close a real target gap first.
+
+        Matching is best-effort: any failure or an unmatched target silently
+        falls back to the historical ordering so a catalog shape the matcher
+        does not understand can never stop collection.
+        """
+        if not rows:
+            return []
+        targets = self._unresolved_target_rows(conn, aggregate_book_id, limit=400)
+        if not targets:
+            return rows[:limit]
+        catalog_rows = conn.execute(
+            """
+            SELECT source_chapter_id, raw_order, title
+            FROM source_catalog_entries
+            WHERE aggregate_book_id = ? AND source_id = ? AND source_book_id = ?
+            ORDER BY raw_order ASC
+            """,
+            (aggregate_book_id, source_id, source_book_id),
+        ).fetchall()
+        if not catalog_rows:
+            return rows[:limit]
+        catalog = [
+            {
+                "index": int(item[1] or 0),
+                "title": str(item[2] or ""),
+                "sourceChapterId": str(item[0] or ""),
+            }
+            for item in catalog_rows
+        ]
+        priority_ids: set[str] = set()
+        try:
+            from app.services.toc_matcher import build_toc_index, match_toc_entries
+
+            toc_index = build_toc_index(
+                catalog, ordinal_extractor=_toc_ordinal_from_title
+            )
+            for chapter_index, _chapter_id, title in targets:
+                matches = match_toc_entries(
+                    cand_chapters=catalog,
+                    target_index=int(chapter_index or 0),
+                    target_title=str(title or ""),
+                    max_matches=1,
+                    toc_index=toc_index,
+                )
+                if len(matches) == 1:
+                    matched_id = str(matches[0].get("sourceChapterId") or "")
+                    if matched_id:
+                        priority_ids.add(matched_id)
+        except Exception:  # pragma: no cover - defensive, never blocks collection
+            return rows[:limit]
+        due_ids = {str(row[0] or "") for row in rows}
+        priority_ids &= due_ids
+        if not priority_ids:
+            return rows[:limit]
+        rank = {
+            ENTRY_UNCOLLECTED: 0,
+            ENTRY_INCOMPLETE: 1,
+            ENTRY_REVIEW_DUE: 2,
+            ENTRY_FAILED: 3,
+        }
+        priority_rows = [row for row in rows if str(row[0] or "") in priority_ids]
+        priority_rows.sort(
+            key=lambda row: (rank.get(str(row[4] or ""), 9), -int(row[1] or 0))
+        )
+        rest_rows = [row for row in rows if str(row[0] or "") not in priority_ids]
+        return (priority_rows + rest_rows)[:limit]
+
+    def _unresolved_target_rows(
+        self,
+        conn: sqlite3.Connection,
+        aggregate_book_id: str,
+        *,
+        limit: int = 1000,
+    ) -> list[tuple[int, str, str]]:
+        """Unresolved, non-manual targets newest-first, conflicts excluded."""
+        rows = conn.execute(
+            """
+            SELECT t.chapter_index, t.chapter_id, t.title
+            FROM aggregate_chapter_tasks t
+            WHERE t.aggregate_book_id = ? AND t.chapter_index > 0
+              AND COALESCE(t.manual_supplement, 0) = 0
+              AND NOT (
+                  t.status IN ('processed', 'fallback')
+                  AND COALESCE(t.preview_only, 0) = 0
+                  AND COALESCE(t.content_length, 0) > 0
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM aggregate_chapter_tasks c
+                  WHERE c.aggregate_book_id = t.aggregate_book_id
+                    AND c.chapter_index = t.chapter_index
+                    AND c.chapter_id <> t.chapter_id
+              )
+            ORDER BY t.chapter_index DESC
+            LIMIT ?
+            """,
+            (aggregate_book_id, max(1, int(limit))),
+        ).fetchall()
+        return [
+            (int(row[0] or 0), str(row[1] or ""), str(row[2] or "")) for row in rows
+        ]
+
     async def collect_due(
         self,
         *,
@@ -890,6 +1142,7 @@ class SourceCollector:
         fetch_chapter: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
         limit: int = 8,
         now: datetime | None = None,
+        prioritize_unresolved: bool = False,
     ) -> dict[str, Any]:
         """Collect due source chapters through ``fetch_chapter``.
 
@@ -931,6 +1184,7 @@ class SourceCollector:
             source_book_id=source_book_id,
             limit=limit,
             now=current,
+            prioritize_unresolved=prioritize_unresolved,
         )
         if not entries:
             return {"ok": True, "reason": "", "collected": 0, "attempted": 0}
@@ -1020,6 +1274,201 @@ class SourceCollector:
             "failed": failed,
             "attempted": attempted,
             "pendingCount": int(pending or 0),
+        }
+
+    def link_collected_versions_to_targets(
+        self, aggregate_book_id: str, *, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """Bind collected full bodies to the target chapters they resolve.
+
+        This is the bridge the background loop was missing: the collector used
+        to write catalog entries and versions that nothing ever read, so the
+        local aggregator only ever saw the legacy snapshot table. Every binding
+        here points at an already stored version (no network), is scoped to
+        enabled non-primary sources, skips conflicted positions, and is
+        idempotent: re-linking the same version never bumps the generation.
+        """
+        current = now or _utc_now()
+        book_id = str(aggregate_book_id or "").strip()
+        if not book_id:
+            return {
+                "bookId": "",
+                "linked": 0,
+                "targetsTouched": 0,
+                "unresolvedTargets": 0,
+            }
+        stamp = _format_time(current)
+        with self._conn() as conn:
+            book = conn.execute(
+                """
+                SELECT primary_source_id FROM aggregate_book_tasks
+                WHERE aggregate_book_id = ?
+                """,
+                (book_id,),
+            ).fetchone()
+            primary_source_id = str((book or [""])[0] or "").strip()
+            source_rows = conn.execute(
+                """
+                SELECT source_id, source_book_id
+                FROM aggregate_book_sources
+                WHERE aggregate_book_id = ? AND enabled = 1
+                  AND COALESCE(role, '') <> 'primary'
+                ORDER BY source_id ASC
+                """,
+                (book_id,),
+            ).fetchall()
+            sources: dict[str, str] = {}
+            for source_id, source_book_id in source_rows:
+                sid = str(source_id or "").strip()
+                if not sid or sid == primary_source_id:
+                    continue
+                if sid.startswith("qidian_com_"):
+                    # Official Qidian plugins are the primary mirror, never a
+                    # third-party candidate; re-collecting them duplicates work.
+                    continue
+                sources.setdefault(sid, str(source_book_id or "").strip())
+
+            targets = self._unresolved_target_rows(conn, book_id, limit=1000)
+            if not targets or not sources:
+                return {
+                    "bookId": book_id,
+                    "linked": 0,
+                    "targetsTouched": 0,
+                    "unresolvedTargets": len(targets),
+                }
+
+            from app.services.toc_matcher import build_toc_index, match_toc_entries
+
+            linked = 0
+            touched: set[str] = set()
+            for source_id, source_book_id in sources.items():
+                catalog_rows = conn.execute(
+                    """
+                    SELECT source_chapter_id, raw_order, title, source_book_id,
+                           best_full_version_id
+                    FROM source_catalog_entries
+                    WHERE aggregate_book_id = ? AND source_id = ?
+                      AND (source_book_id = ? OR ? = '')
+                    ORDER BY raw_order ASC
+                    """,
+                    (book_id, source_id, source_book_id, source_book_id),
+                ).fetchall()
+                if not catalog_rows:
+                    continue
+                catalog: list[dict[str, Any]] = []
+                for row in catalog_rows:
+                    catalog.append(
+                        {
+                            "index": int(row[1] or 0),
+                            "title": str(row[2] or ""),
+                            "sourceChapterId": str(row[0] or ""),
+                            "sourceBookId": str(row[3] or ""),
+                            "bestFullVersionId": str(row[4] or ""),
+                        }
+                    )
+                toc_index = build_toc_index(
+                    catalog, ordinal_extractor=_toc_ordinal_from_title
+                )
+                for chapter_index, chapter_id, title in targets:
+                    matches = match_toc_entries(
+                        cand_chapters=catalog,
+                        target_index=int(chapter_index or 0),
+                        target_title=title,
+                        max_matches=1,
+                        toc_index=toc_index,
+                    )
+                    if len(matches) != 1:
+                        continue
+                    matched = matches[0]
+                    version_id = str(matched.get("bestFullVersionId") or "")
+                    if not version_id:
+                        continue
+                    matched_source_chapter_id = str(
+                        matched.get("sourceChapterId") or ""
+                    )
+                    if not matched_source_chapter_id:
+                        continue
+                    matched_source_book_id = str(matched.get("sourceBookId") or "")
+                    existing = conn.execute(
+                        """
+                        SELECT source_version_id, status
+                        FROM target_chapter_bindings
+                        WHERE aggregate_book_id = ? AND target_chapter_id = ?
+                          AND source_id = ? AND source_book_id = ?
+                          AND source_chapter_id = ?
+                        """,
+                        (
+                            book_id,
+                            chapter_id,
+                            source_id,
+                            matched_source_book_id,
+                            matched_source_chapter_id,
+                        ),
+                    ).fetchone()
+                    if (
+                        existing is not None
+                        and str(existing[0] or "") == version_id
+                        and str(existing[1] or "") != "rejected"
+                    ):
+                        continue
+                    state = conn.execute(
+                        """
+                        SELECT COALESCE(MAX(pending_generation), 0),
+                               COALESCE(MAX(processed_generation), 0)
+                        FROM target_chapter_bindings
+                        WHERE aggregate_book_id = ? AND target_chapter_id = ?
+                        """,
+                        (book_id, chapter_id),
+                    ).fetchone()
+                    max_pending = int((state or (0, 0))[0] or 0)
+                    max_processed = int((state or (0, 0))[1] or 0)
+                    next_generation = max(max_pending, max_processed) + 1
+                    conn.execute(
+                        """
+                        INSERT INTO target_chapter_bindings (
+                            aggregate_book_id, target_chapter_id, source_id,
+                            source_book_id, source_chapter_id, source_version_id,
+                            anchor_version, match_basis, confidence,
+                            policy_version, pending_generation,
+                            processed_generation, status, reject_reason,
+                            updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, '', ?, 0.85, ?, ?, 0,
+                                  'pending', '', ?)
+                        ON CONFLICT(
+                            aggregate_book_id, target_chapter_id, source_id,
+                            source_book_id, source_chapter_id
+                        ) DO UPDATE SET
+                            source_version_id = excluded.source_version_id,
+                            anchor_version = '',
+                            match_basis = excluded.match_basis,
+                            confidence = excluded.confidence,
+                            policy_version = excluded.policy_version,
+                            pending_generation = excluded.pending_generation,
+                            status = excluded.status,
+                            reject_reason = '',
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            book_id,
+                            chapter_id,
+                            source_id,
+                            matched_source_book_id,
+                            matched_source_chapter_id,
+                            version_id,
+                            COLLECTOR_LINK_MATCH_BASIS,
+                            COLLECTOR_LINK_POLICY_VERSION,
+                            next_generation,
+                            stamp,
+                        ),
+                    )
+                    linked += 1
+                    touched.add(chapter_id)
+            conn.commit()
+        return {
+            "bookId": book_id,
+            "linked": linked,
+            "targetsTouched": len(touched),
+            "unresolvedTargets": len(targets),
         }
 
     def _persist_result(

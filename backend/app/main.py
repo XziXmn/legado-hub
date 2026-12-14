@@ -115,6 +115,7 @@ async def lifespan(app: FastAPI):
 
     stop_event = asyncio.Event()
     shared_book_scheduler = SharedBookScheduler()
+    shared_book_scheduler.enable_continuous_collection = True
     aggregate_task = asyncio.create_task(shared_book_scheduler.run_forever(stop_event))
     ping_task = asyncio.create_task(SourcePingScheduler().run_forever(stop_event))
     lexicon_task = asyncio.create_task(_update_lexicon_on_startup())

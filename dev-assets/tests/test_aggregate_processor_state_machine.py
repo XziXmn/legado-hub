@@ -5952,3 +5952,247 @@ def test_detect_suspected_correlations_flags_shared_rare_typo(tmp_path):
         if entry.get("targetIndex") in {20, 25, 30}
     )
 
+
+
+# ── phase 5 (0.5.1): official TOC position reconcile ─────────────────────────
+
+
+def test_reconcile_toc_positions_resolves_deleted_notice_and_shifted_chapters_without_losing_content(
+    tmp_path,
+):
+    from app.services.aggregate_virtual_source import VIRTUAL_SOURCE_ID
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:reconcile"
+    _insert_book(db_path, book_id)
+    processor = AggregateProcessor(db_path)
+    storage = SharedBookStorage(root=db_path.parent / "library")
+    book_dir = storage.shared_book_dir(book_name="测试书", author="作者")
+    chapters_dir = book_dir / "chapters"
+    chapters_dir.mkdir(parents=True, exist_ok=True)
+
+    # Reproduces the live 天命之上 collision: a deleted zero-word leave notice
+    # still occupies the position the official catalog now gives to a real
+    # chapter, and a later insert put two full chapters on one index.
+    rows = [
+        # chapter_id suffix, index, source_chapter_id, title, status,
+        # preview_only, content_length, source_word_count, manual, body
+        ("ch1", 1, "official_src:ch1", "第一章 起风", "processed", 0, 3200, 3200, 0,
+         "第一章正文。" * 60),
+        ("notice2", 2, "official_src:notice2", "请个假", "fallback", 1, 0, 0, 0, ""),
+        ("ch3", 3, "official_src:ch3", "第二章 大帝之资", "fallback", 1, 3100, 3208, 0,
+         "第二章正文。" * 60),
+        ("ch4", 4, "official_src:ch4", "第三章 有病", "fallback", 1, 3000, 3084, 0,
+         "第三章正文。" * 60),
+        ("ch5", 4, "official_src:ch5", "第四章 有狗", "fallback", 1, 3000, 3010, 0,
+         "第四章正文。" * 60),
+    ]
+    files: dict[str, Path] = {}
+    with sqlite3.connect(db_path) as conn:
+        for suffix, index, source_id, title, status, preview, length, words, manual, body in rows:
+            chapter_id = f"{book_id}:{suffix}"
+            file_name = f"chapters/idx{index}-{suffix}.md"
+            path = book_dir / file_name
+            path.write_text(
+                f"# {title}\n\n{body}\n", encoding="utf-8"
+            )
+            files[suffix] = path
+            conn.execute(
+                """
+                INSERT INTO aggregate_chapter_tasks
+                    (chapter_id, aggregate_book_id, source_chapter_id,
+                     chapter_index, title, status, preview_only, content_length,
+                     source_word_count, manual_supplement, content_file_path,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                """,
+                (
+                    chapter_id,
+                    book_id,
+                    source_id,
+                    index,
+                    title,
+                    status,
+                    preview,
+                    length,
+                    words,
+                    manual,
+                    str(path),
+                ),
+            )
+        conn.commit()
+
+    # The legacy per-index upsert could only keep one of two rows on index 4,
+    # so chapter ch4 is missing from the index while its body sits on disk.
+    legacy_index = {
+        "schemaVersion": 2,
+        "bookId": book_id,
+        "chapters": [
+            {
+                "index": 1,
+                "title": "第一章 起风",
+                "file": "chapters/idx1-ch1.md",
+                "sourceChapterId": "official_src:ch1",
+                "status": "proofread_complete",
+            },
+            {
+                "index": 3,
+                "title": "第二章 大帝之资",
+                "file": "chapters/idx3-ch3.md",
+                "sourceChapterId": "official_src:ch3",
+                "status": "preview",
+            },
+            {
+                "index": 4,
+                "title": "第四章 有狗",
+                "file": "chapters/idx4-ch5.md",
+                "sourceChapterId": "official_src:ch5",
+                "status": "preview",
+            },
+        ],
+    }
+    storage.atomic_write_json(
+        storage.chapter_index_path(book_name="测试书", author="作者"), legacy_index
+    )
+
+    official = [
+        {"chapterId": "official_src:ch1", "title": "第一章 起风"},
+        {"chapterId": "official_src:ch3", "title": "第二章 大帝之资"},
+        {"chapterId": "official_src:ch4", "title": "第三章 有病"},
+        {"chapterId": "official_src:ch5", "title": "第四章 有狗"},
+        {"chapterId": "official_src:ch6", "title": "第五章 畜生们"},
+    ]
+
+    # A truncated catalog must never look like "the author deleted everything".
+    short = processor.reconcile_toc_positions(book_id, official[:2], apply=True)
+    assert short["ok"] is False
+    assert short["reason"] == "toc_too_short_for_reconcile"
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM aggregate_chapter_tasks WHERE aggregate_book_id = ?",
+            (book_id,),
+        ).fetchone()[0] == 5
+
+    dry = processor.reconcile_toc_positions(book_id, official, apply=False)
+    assert dry["ok"] is True
+    assert dry["applied"] is False
+    assert dry["reason"] == "dry_run"
+    assert dry["blockedConflicts"] == []
+    assert [item["chapterId"] for item in dry["removedNotices"]] == [
+        f"{book_id}:notice2"
+    ]
+    assert dry["removedUnprocessed"] == []
+    assert dry["orphanKept"] == []
+    assert {(item["fromIndex"], item["toIndex"]) for item in dry["moves"]} == {
+        (3, 2),
+        (4, 3),
+    }
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM aggregate_chapter_tasks WHERE aggregate_book_id = ?",
+            (book_id,),
+        ).fetchone()[0] == 5
+    assert len(
+        storage._read_json(
+            storage.chapter_index_path(book_name="测试书", author="作者")
+        )["chapters"]
+    ) == 3
+
+    applied = processor.reconcile_toc_positions(book_id, official, apply=True)
+    assert applied["ok"] is True
+    assert applied["applied"] is True
+    assert applied["movedCount"] == 2
+    assert applied["removedNoticeCount"] == 1
+    assert applied["removedUnprocessedCount"] == 0
+    assert applied["orphanKeptCount"] == 0
+    assert applied["chapterIndexSync"]["restored"] == 1
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        layout = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT chapter_id, source_chapter_id, chapter_index, title
+                FROM aggregate_chapter_tasks
+                WHERE aggregate_book_id = ?
+                ORDER BY chapter_index ASC
+                """,
+                (book_id,),
+            )
+        ]
+        logs = conn.execute(
+            """
+            SELECT COUNT(*) FROM aggregate_operation_logs
+            WHERE aggregate_book_id = ? AND operation_type = 'toc_position_reconcile'
+            """,
+            (book_id,),
+        ).fetchone()[0]
+        snapshots = conn.execute(
+            "SELECT COUNT(*) FROM aggregate_source_snapshots WHERE aggregate_book_id = ?",
+            (book_id,),
+        ).fetchone()[0]
+
+    # The deleted notice is gone, both real chapters keep their own position and
+    # no positive-word chapter was dropped.
+    assert [(row["source_chapter_id"], row["chapter_index"]) for row in layout] == [
+        ("official_src:ch1", 1),
+        ("official_src:ch3", 2),
+        ("official_src:ch4", 3),
+        ("official_src:ch5", 4),
+    ]
+    assert logs == 1
+    assert snapshots == 0
+
+    index_payload = storage._read_json(
+        storage.chapter_index_path(book_name="测试书", author="作者")
+    )
+    index_entries = index_payload["chapters"]
+    assert [entry["index"] for entry in index_entries] == [1, 2, 3, 4]
+    assert len({entry["index"] for entry in index_entries}) == len(index_entries)
+    by_source = {
+        entry["sourceChapterId"]: entry for entry in index_entries
+    }
+    assert set(by_source) == {
+        "official_src:ch1",
+        "official_src:ch3",
+        "official_src:ch4",
+        "official_src:ch5",
+    }
+    # The previously overwritten chapter is back with its original file name.
+    assert by_source["official_src:ch4"]["file"].endswith("idx4-ch4.md")
+    assert by_source["official_src:ch5"]["file"].endswith("idx4-ch5.md")
+
+    # Every body is still on disk and still readable.
+    for suffix in ("ch3", "ch4", "ch5"):
+        text = files[suffix].read_text(encoding="utf-8")
+        assert "正文。" in text
+
+    library = LibraryBooksService(
+        db_path=db_path, shared_book_storage=storage
+    )
+    for suffix, expected in (
+        ("ch4", "第三章正文。"),
+        ("ch5", "第四章正文。"),
+    ):
+        chapter_id = None
+        for entry in index_entries:
+            if entry["sourceChapterId"] == f"official_src:{suffix}":
+                aggregate_url = make_aggregate_chapter_url(
+                    aggregate_book_id=book_id,
+                    source_chapter_id=entry["sourceChapterId"],
+                    title=entry["title"],
+                    index=entry["index"],
+                )
+                chapter_id = encode_chapter_id(VIRTUAL_SOURCE_ID, aggregate_url)
+                break
+        assert chapter_id
+        payload = library.read_shared_chapter(chapter_id, published_only=False)
+        assert payload is not None
+        assert expected in str(payload.get("content") or "")
+
+    # A second run is a no-op: the plan is empty and nothing moves.
+    stable = processor.reconcile_toc_positions(book_id, official, apply=True)
+    assert stable["ok"] is True
+    assert stable["applied"] is False
+    assert stable["reason"] == "already_aligned"

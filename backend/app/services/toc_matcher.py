@@ -17,6 +17,7 @@ Two invariants make the prefilter safe:
 
 from __future__ import annotations
 
+import re
 import statistics
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
@@ -179,6 +180,114 @@ def match_candidate_toc_entries_indexed(
         return [item[2] for item in title_matches[:max_matches]]
     index_fallbacks.sort(key=lambda item: item[0])
     return [item[1] for item in index_fallbacks[:max_matches]]
+
+
+def chapter_ordinal_from_title(title: str) -> int | None:
+    """Extract the chapter ordinal, preferring the chapter marker.
+
+    Mirrors ``AggregateProcessor._chapter_ordinal_from_title`` exactly: volume
+    markers are only a fallback, because a title like ``第一卷 第128章`` must
+    compare against the chapter number (128), not the volume number (1).
+    """
+    from app.services.aggregate_alignment import _parse_chinese_number
+
+    text = str(title or "")
+    for pattern in (
+        r"第\s*([零〇一二两三四五六七八九十百千万\d]+)\s*[章节回话]",
+        r"第\s*([零〇一二两三四五六七八九十百千万\d]+)\s*[卷篇部集]",
+    ):
+        match = re.search(pattern, text)
+        if match:
+            return _parse_chinese_number(match.group(1))
+    return None
+
+
+def candidate_title_match_rank(
+    target_title: str,
+    candidate_title: str,
+) -> tuple[int, float, int] | None:
+    """Rank one candidate title against a target title.
+
+    Mirrors ``AggregateProcessor._candidate_title_match_rank`` exactly so the
+    collector can reuse the catalog matcher without owning a processor.
+    """
+    if not target_title or not candidate_title:
+        return None
+    from app.services.aggregate_alignment import (
+        chapter_name_similarity,
+        chapter_title_similarity,
+    )
+
+    similarity = chapter_title_similarity(target_title, candidate_title)
+    target_ordinal = chapter_ordinal_from_title(target_title)
+    candidate_ordinal = chapter_ordinal_from_title(candidate_title)
+    if target_ordinal is not None and candidate_ordinal is not None:
+        ordinal_gap = abs(target_ordinal - candidate_ordinal)
+        name_similarity = chapter_name_similarity(target_title, candidate_title)
+        if name_similarity >= 0.8:
+            return (0, name_similarity, ordinal_gap)
+        if similarity >= 0.75 and ordinal_gap <= 5:
+            return (1, similarity, ordinal_gap)
+        if ordinal_gap <= 2:
+            return (2, similarity, ordinal_gap)
+        return None
+    if similarity >= 0.75:
+        return (0, similarity, 0)
+    return None
+
+
+def distant_ordinal_match_allowed(
+    *,
+    target_index: int,
+    target_ordinal: int | None,
+    candidate_index: int,
+    candidate_ordinal: int | None,
+    index_gap: int,
+) -> bool:
+    """Allow a far catalog row only for a high-confidence ordinal match.
+
+    Mirrors ``AggregateProcessor._distant_ordinal_match_allowed`` exactly.
+    """
+    if target_ordinal is None or candidate_ordinal is None:
+        return False
+    if target_ordinal < 20 or candidate_ordinal < 20:
+        return False
+    if abs(target_ordinal - candidate_ordinal) > 5:
+        return False
+    if abs(target_index - target_ordinal) > max(
+        DEFAULT_MAX_INDEX_DRIFT, int(target_index * 0.25)
+    ):
+        return False
+    if abs(candidate_index - candidate_ordinal) > max(
+        DEFAULT_MAX_INDEX_DRIFT, int(candidate_index * 0.25)
+    ):
+        return False
+    allowed_gap = max(
+        DEFAULT_MAX_INDEX_DRIFT,
+        int(max(target_index, candidate_index) * 0.20),
+    )
+    return index_gap <= allowed_gap
+
+
+def match_toc_entries(
+    *,
+    cand_chapters: Sequence[dict[str, Any]],
+    target_index: int,
+    target_title: str,
+    max_matches: int = 1,
+    toc_index: TocIndex | None = None,
+) -> list[dict[str, Any]]:
+    """Match a target chapter against a catalog using the production fns."""
+    return match_candidate_toc_entries_indexed(
+        cand_chapters=cand_chapters,
+        target_index=target_index,
+        target_title=target_title,
+        ordinal_extractor=chapter_ordinal_from_title,
+        title_rank_fn=candidate_title_match_rank,
+        distant_allowed_fn=distant_ordinal_match_allowed,
+        max_matches=max_matches,
+        toc_index=toc_index,
+    )
 
 
 def _volume_boundary(title: str) -> bool:

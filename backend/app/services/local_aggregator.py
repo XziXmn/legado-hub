@@ -1809,7 +1809,16 @@ class LocalAggregator:
                                 > COALESCE(b.processed_generation, 0)
                       )
                   )
-                ORDER BY t.chapter_index ASC
+                ORDER BY
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM target_chapter_bindings b
+                        WHERE b.aggregate_book_id = t.aggregate_book_id
+                          AND b.target_chapter_id = t.chapter_id
+                          AND b.source_id <> '__local__'
+                          AND COALESCE(b.pending_generation, 0)
+                              > COALESCE(b.processed_generation, 0)
+                    ) THEN 0 ELSE 1 END,
+                    t.chapter_index ASC
                 """,
                 (book_id,),
             ).fetchall()

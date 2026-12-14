@@ -769,12 +769,497 @@ class AggregateProcessor:
         self._free_chapter_end_index_cache[aggregate_book_id] = free_chapter_end_index
         self._persist_free_chapter_end_index(aggregate_book_id, payload, free_chapter_end_index)
 
+        # A preview chapter keeps ``status='fallback'``, which the per-row update
+        # above deliberately never repositions. When the official catalog then
+        # inserts or deletes a notice, a new chapter can land on a position an
+        # old preview still occupies. Repair that drift from the same official
+        # catalog instead of leaving two rows at one index forever.
+        if chapters:
+            try:
+                if self._has_position_conflict(aggregate_book_id):
+                    reconcile = self.reconcile_toc_positions(
+                        aggregate_book_id, chapters, apply=True
+                    )
+                    if not reconcile.get("ok"):
+                        logger.info(
+                            "TOC position reconcile skipped for %s: %s",
+                            aggregate_book_id,
+                            reconcile.get("reason"),
+                        )
+            except Exception:
+                logger.warning(
+                    "TOC position reconcile failed for %s", aggregate_book_id,
+                    exc_info=True,
+                )
+
         self._refresh_shared_book_state(aggregate_book_id)
         return {
             "registered": True, "chapterCount": registered,
             "newChapters": new_count, "updatedChapters": updated_count,
             "removedChapters": removed_count,
         }
+
+    def _has_position_conflict(self, aggregate_book_id: str) -> bool:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM aggregate_chapter_tasks
+                WHERE aggregate_book_id = ?
+                GROUP BY chapter_index
+                HAVING COUNT(*) > 1
+                LIMIT 1
+                """,
+                (aggregate_book_id,),
+            ).fetchone()
+        return row is not None
+
+    def reconcile_toc_positions(
+        self,
+        aggregate_book_id: str,
+        official_chapters: list[dict[str, Any]],
+        *,
+        apply: bool = True,
+        actor_user_id: str = "system",
+        actor_role: str = "admin",
+    ) -> dict[str, Any]:
+        """Align stored target positions with the current official catalog.
+
+        A processed or preview row is never repositioned by ``register_toc``, so
+        an official insert/delete silently leaves a stale index behind and the
+        next new chapter lands on top of it. This method is the only writer that
+        moves such rows: it matches by ``source_chapter_id`` (the source-side
+        identity, never the position), drops a removed zero-word notice, and
+        refuses to run when the official catalog looks truncated or when the
+        final layout would still contain duplicates.
+        """
+        book_id = str(aggregate_book_id or "").strip()
+        if not book_id:
+            return {"ok": False, "applied": False, "reason": "missing_book_id"}
+        chapters = [item for item in (official_chapters or []) if isinstance(item, dict)]
+        with self._conn() as conn:
+            book = conn.execute(
+                """
+                SELECT name, author, primary_book_id, primary_source_id
+                FROM aggregate_book_tasks
+                WHERE aggregate_book_id = ?
+                """,
+                (book_id,),
+            ).fetchone()
+            if book is None:
+                return {"ok": False, "applied": False, "reason": "book_not_found"}
+            rows = conn.execute(
+                """
+                SELECT chapter_id, COALESCE(source_chapter_id, ''), chapter_index,
+                       title, status, COALESCE(preview_only, 0),
+                       COALESCE(content_length, 0), COALESCE(source_word_count, 0),
+                       COALESCE(manual_supplement, 0), COALESCE(content_file_path, '')
+                FROM aggregate_chapter_tasks
+                WHERE aggregate_book_id = ?
+                ORDER BY chapter_index ASC, chapter_id ASC
+                """,
+                (book_id,),
+            ).fetchall()
+
+        existing = [
+            {
+                "chapterId": str(row[0] or ""),
+                "sourceChapterId": str(row[1] or ""),
+                "chapterIndex": int(row[2] or 0),
+                "title": str(row[3] or ""),
+                "status": str(row[4] or ""),
+                "previewOnly": int(row[5] or 0),
+                "contentLength": int(row[6] or 0),
+                "sourceWordCount": int(row[7] or 0),
+                "manualSupplement": int(row[8] or 0),
+                "contentFilePath": str(row[9] or ""),
+            }
+            for row in rows
+            if str(row[0] or "")
+        ]
+        base: dict[str, Any] = {
+            "bookId": book_id,
+            "existingCount": len(existing),
+            "officialCount": len(chapters),
+            "moves": [],
+            "removedNotices": [],
+            "removedUnprocessed": [],
+            "orphanKept": [],
+            "blockedConflicts": [],
+        }
+        if not chapters:
+            return {**base, "ok": False, "applied": False, "reason": "empty_official_toc"}
+        required = max(1, int(len(existing) * 0.8))
+        if len(chapters) < required:
+            # A transient short response must never look like "the author
+            # deleted 500 chapters"; refusing here keeps every body intact.
+            return {
+                **base,
+                "ok": False,
+                "applied": False,
+                "reason": "toc_too_short_for_reconcile",
+                "requiredCount": required,
+            }
+
+        primary_book_id = str(book[2] or "")
+        source_id = (
+            primary_book_id.split(":", 1)[0]
+            if ":" in primary_book_id
+            else str(book[3] or "")
+        )
+        official_by_source: dict[str, tuple[int, str]] = {}
+        for index, chapter in enumerate(chapters, start=1):
+            raw_url = chapter.get("rawChapterUrl") or chapter.get("chapterUrl") or ""
+            source_chapter_id = chapter.get("chapterId") or (
+                encode_chapter_id(source_id, raw_url)
+                if source_id and raw_url
+                else f"{book_id}:{index}"
+            )
+            if source_chapter_id:
+                official_by_source[str(source_chapter_id)] = (
+                    index,
+                    str(chapter.get("title") or ""),
+                )
+
+        final_positions: dict[str, int] = {}
+        final_by_source: dict[str, int] = {}
+        moves: list[dict[str, Any]] = []
+        removed_notices: list[dict[str, Any]] = []
+        removed_unprocessed: list[dict[str, Any]] = []
+        orphan_kept: list[dict[str, Any]] = []
+        for item in existing:
+            chapter_id = item["chapterId"]
+            matched = official_by_source.get(item["sourceChapterId"])
+            if matched is not None:
+                new_index, official_title = matched
+                final_positions[chapter_id] = new_index
+                if item["sourceChapterId"]:
+                    final_by_source[item["sourceChapterId"]] = new_index
+                if new_index != item["chapterIndex"]:
+                    moves.append(
+                        {
+                            "chapterId": chapter_id,
+                            "sourceChapterId": item["sourceChapterId"],
+                            "fromIndex": item["chapterIndex"],
+                            "toIndex": new_index,
+                            "title": official_title or item["title"],
+                        }
+                    )
+                continue
+            reason = ""
+            if (
+                item["manualSupplement"] == 0
+                and item["previewOnly"] == 1
+                and item["sourceWordCount"] == 0
+            ):
+                reason = "removed_zero_word_notice"
+            elif item["status"] not in ("processed", "fallback"):
+                reason = "removed_unprocessed"
+            if reason == "removed_zero_word_notice":
+                removed_notices.append({**item, "reason": reason})
+                continue
+            if reason == "removed_unprocessed":
+                removed_unprocessed.append({**item, "reason": reason})
+                continue
+            final_positions[chapter_id] = item["chapterIndex"]
+            orphan_kept.append({**item, "keepIndex": item["chapterIndex"]})
+
+        blocked: list[dict[str, Any]] = []
+        owner_by_index: dict[int, str] = {}
+        for chapter_id, new_index in final_positions.items():
+            if new_index <= 0:
+                continue
+            owner = owner_by_index.get(new_index)
+            if owner is not None:
+                blocked.append(
+                    {
+                        "chapterId": chapter_id,
+                        "chapterIndex": new_index,
+                        "conflictsWith": owner,
+                    }
+                )
+                continue
+            owner_by_index[new_index] = chapter_id
+
+        plan = {
+            **base,
+            "moves": moves,
+            "removedNotices": removed_notices,
+            "removedUnprocessed": removed_unprocessed,
+            "orphanKept": orphan_kept,
+            "blockedConflicts": blocked,
+        }
+        if blocked:
+            return {
+                **plan,
+                "ok": False,
+                "applied": False,
+                "reason": "unresolved_index_collision",
+            }
+        if not moves and not removed_notices and not removed_unprocessed:
+            return {**plan, "ok": True, "applied": False, "reason": "already_aligned"}
+        if not apply:
+            return {**plan, "ok": True, "applied": False, "reason": "dry_run"}
+
+        now = self._now()
+        with self._conn() as conn:
+            for item in removed_notices + removed_unprocessed:
+                conn.execute(
+                    "DELETE FROM aggregate_chapter_tasks WHERE chapter_id = ? AND aggregate_book_id = ?",
+                    (item["chapterId"], book_id),
+                )
+            for item in moves:
+                conn.execute(
+                    """
+                    UPDATE aggregate_chapter_tasks
+                    SET chapter_index = ?, updated_at = ?
+                    WHERE chapter_id = ? AND aggregate_book_id = ?
+                    """,
+                    (item["toIndex"], now, item["chapterId"], book_id),
+                )
+            conn.execute(
+                """
+                UPDATE aggregate_book_tasks
+                SET total_chapters = (
+                        SELECT COUNT(*) FROM aggregate_chapter_tasks
+                        WHERE aggregate_book_id = ?
+                    ),
+                    processed_chapters = (
+                        SELECT COUNT(*) FROM aggregate_chapter_tasks
+                        WHERE aggregate_book_id = ? AND status IN ('processed', 'fallback')
+                    ),
+                    failed_chapters = (
+                        SELECT COUNT(*) FROM aggregate_chapter_tasks
+                        WHERE aggregate_book_id = ? AND status = 'error'
+                    ),
+                    updated_at = ?
+                WHERE aggregate_book_id = ?
+                """,
+                (book_id, book_id, book_id, now, book_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO aggregate_operation_logs
+                    (aggregate_book_id, actor_user_id, actor_role, operation_type,
+                     before_json, after_json, created_at)
+                VALUES (?, ?, ?, 'toc_position_reconcile', ?, ?, ?)
+                """,
+                (
+                    book_id,
+                    str(actor_user_id or ""),
+                    str(actor_role or ""),
+                    json.dumps(
+                        {
+                            "existingCount": len(existing),
+                            "officialCount": len(chapters),
+                            "moves": moves,
+                            "removedNotices": removed_notices,
+                            "removedUnprocessed": removed_unprocessed,
+                            "orphanKept": orphan_kept,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "movedCount": len(moves),
+                            "removedNoticeCount": len(removed_notices),
+                            "removedUnprocessedCount": len(removed_unprocessed),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
+            )
+            conn.commit()
+
+        index_sync = self._reposition_chapter_index_file(
+            book_name=str(book[0] or ""),
+            author=str(book[1] or ""),
+            retained_tasks=[
+                {**item, "newIndex": final_positions[item["chapterId"]]}
+                for item in existing
+                if item["chapterId"] in final_positions
+            ],
+            removed_source_ids={
+                item["sourceChapterId"]
+                for item in removed_notices + removed_unprocessed
+                if item["sourceChapterId"]
+                and item["sourceChapterId"] not in final_by_source
+            },
+            removed_file_names={
+                Path(str(item.get("contentFilePath") or "")).name
+                for item in removed_notices + removed_unprocessed
+                if str(item.get("contentFilePath") or "").strip()
+            },
+        )
+        self._refresh_shared_book_state(book_id)
+        return {
+            **plan,
+            "ok": True,
+            "applied": True,
+            "movedCount": len(moves),
+            "removedNoticeCount": len(removed_notices),
+            "removedUnprocessedCount": len(removed_unprocessed),
+            "orphanKeptCount": len(orphan_kept),
+            "chapterIndexSync": index_sync,
+        }
+
+    def _reposition_chapter_index_file(
+        self,
+        *,
+        book_name: str,
+        author: str,
+        retained_tasks: list[dict[str, Any]],
+        removed_source_ids: set[str],
+        removed_file_names: set[str],
+    ) -> dict[str, Any]:
+        """Rewrite ``chapter_index.json`` positions without touching bodies.
+
+        Two things the old per-index upsert could not do:
+
+        * only the ``index`` field moves; every ``file`` name stays exactly as
+          published, so chapter bodies on disk are never renamed or rewritten;
+        * a position collision used to overwrite one of the two entries, leaving
+          the other body on disk but invisible to the reader. Every retained
+          task whose file exists is re-added, so the moved chapter becomes
+          readable again.
+        """
+        if not book_name:
+            return {"updated": 0, "removed": 0, "restored": 0, "reason": "missing_book_name"}
+        try:
+            storage = self._shared_book_storage()
+            book_dir = storage.shared_book_dir(book_name=book_name, author=author)
+            chapter_index_path = storage.chapter_index_path(
+                book_name=book_name, author=author
+            )
+            metadata_path = storage.metadata_path(book_name=book_name, author=author)
+            payload = storage._read_json(chapter_index_path)
+        except Exception:
+            logger.debug("chapter_index.json read failed for %s", book_name, exc_info=True)
+            return {"updated": 0, "removed": 0, "restored": 0, "reason": "read_failed"}
+        if not isinstance(payload, dict):
+            return {"updated": 0, "removed": 0, "restored": 0, "reason": "missing_index"}
+        entries = payload.get("chapters")
+        if not isinstance(entries, list):
+            return {"updated": 0, "removed": 0, "restored": 0, "reason": "missing_chapters"}
+
+        task_by_source = {
+            str(item.get("sourceChapterId") or ""): item
+            for item in retained_tasks
+            if str(item.get("sourceChapterId") or "")
+        }
+        task_by_file: dict[str, dict[str, Any]] = {}
+        for item in retained_tasks:
+            file_name = Path(str(item.get("contentFilePath") or "")).name
+            if file_name:
+                task_by_file[file_name] = item
+
+        updated = 0
+        removed = 0
+        restored = 0
+        covered_chapter_ids: set[str] = set()
+        next_entries: list[dict[str, Any]] = []
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            file_name = Path(str(item.get("file") or "")).name
+            source_chapter_id = str(item.get("sourceChapterId") or "")
+            if (
+                source_chapter_id and source_chapter_id in removed_source_ids
+            ) or (file_name and file_name in removed_file_names):
+                removed += 1
+                continue
+            task = task_by_source.get(source_chapter_id) or task_by_file.get(file_name)
+            if task is not None:
+                covered_chapter_ids.add(str(task.get("chapterId") or ""))
+                new_index = int(task.get("newIndex", 0) or 0)
+                if new_index > 0 and int(item.get("index", 0) or 0) != new_index:
+                    item = {**item, "index": new_index}
+                    updated += 1
+            next_entries.append(item)
+
+        for task in retained_tasks:
+            chapter_id = str(task.get("chapterId") or "")
+            if not chapter_id or chapter_id in covered_chapter_ids:
+                continue
+            if str(task.get("status") or "") not in ("processed", "fallback"):
+                continue
+            new_index = int(task.get("newIndex", 0) or 0)
+            if new_index <= 0:
+                continue
+            raw_path = str(task.get("contentFilePath") or "").strip()
+            if not raw_path:
+                continue
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = book_dir / candidate
+            try:
+                resolved = candidate.resolve()
+                book_root = book_dir.resolve()
+            except OSError:
+                continue
+            if book_root not in resolved.parents or not resolved.is_file():
+                # A stored path may carry a stale prefix (another container's
+                # library root, or ``library/<book>/chapters``); the file name
+                # under this book's chapters directory is still authoritative.
+                fallback = (book_dir / "chapters" / Path(raw_path).name)
+                try:
+                    fallback_resolved = fallback.resolve()
+                except OSError:
+                    continue
+                if (
+                    book_root not in fallback_resolved.parents
+                    or not fallback_resolved.is_file()
+                ):
+                    continue
+                resolved = fallback_resolved
+            try:
+                markdown = resolved.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            try:
+                trace = storage.parse_trace_block(markdown)
+            except ValueError:
+                trace = {}
+            base_entry: dict[str, Any] = {
+                "index": new_index,
+                "title": str(task.get("title") or ""),
+                "file": resolved.relative_to(book_root).as_posix(),
+                "status": str(task.get("status") or "unknown"),
+                "previewOnly": bool(int(task.get("previewOnly", 0) or 0)),
+                "contentLength": int(task.get("contentLength", 0) or 0),
+                "sourceChapterId": str(task.get("sourceChapterId") or ""),
+            }
+            if markdown:
+                base_entry.update(
+                    storage._chapter_entry_fields_from_markdown(
+                        base_entry, markdown, trace
+                    )
+                )
+            next_entries.append(storage._normalize_chapter_index_entry(base_entry))
+            restored += 1
+
+        next_entries.sort(key=lambda entry: int(entry.get("index", 0) or 0))
+        payload["schemaVersion"] = 2
+        payload["chapters"] = next_entries
+        try:
+            storage.atomic_write_json(chapter_index_path, payload)
+            metadata_payload = storage._read_json(metadata_path) or {}
+            rebuilt = storage.rebuild_metadata_summary(
+                metadata_payload, chapter_index_payload=payload
+            )
+            storage.atomic_write_json(metadata_path, rebuilt)
+        except Exception:
+            logger.warning(
+                "chapter_index.json write failed for %s", book_name, exc_info=True
+            )
+            return {
+                "updated": updated,
+                "removed": removed,
+                "restored": restored,
+                "reason": "write_failed",
+            }
+        return {"updated": updated, "removed": removed, "restored": restored, "reason": ""}
+
 
     def _persist_free_chapter_end_index(
         self, aggregate_book_id: str, payload: dict[str, Any], free_chapter_end_index: int
@@ -5802,58 +6287,34 @@ class AggregateProcessor:
         positions away from the official index while the chapter ordinal and
         descriptive title still agree. Both indexes must stay proportional to
         their own ordinal before the name comparison is trusted.
+
+        The rule lives in ``toc_matcher`` so the source collector can reuse it
+        without owning a processor; this method stays the processor's entrypoint.
         """
-        if target_ordinal is None or candidate_ordinal is None:
-            return False
-        if target_ordinal < 20 or candidate_ordinal < 20:
-            return False
-        if abs(target_ordinal - candidate_ordinal) > 5:
-            return False
-        if abs(target_index - target_ordinal) > max(
-            CANDIDATE_TITLE_MAX_INDEX_DRIFT, int(target_index * 0.25)
-        ):
-            return False
-        if abs(candidate_index - candidate_ordinal) > max(
-            CANDIDATE_TITLE_MAX_INDEX_DRIFT, int(candidate_index * 0.25)
-        ):
-            return False
-        allowed_gap = max(
-            CANDIDATE_TITLE_MAX_INDEX_DRIFT,
-            int(max(target_index, candidate_index) * 0.20),
+        from app.services.toc_matcher import distant_ordinal_match_allowed
+
+        return distant_ordinal_match_allowed(
+            target_index=target_index,
+            target_ordinal=target_ordinal,
+            candidate_index=candidate_index,
+            candidate_ordinal=candidate_ordinal,
+            index_gap=index_gap,
         )
-        return index_gap <= allowed_gap
 
     def _candidate_title_match_rank(
         self,
         target_title: str,
         candidate_title: str,
     ) -> tuple[int, float, int] | None:
-        from app.services.aggregate_alignment import (
-            chapter_name_similarity,
-            chapter_title_similarity,
-        )
+        """Rank a candidate title; the rule lives in ``toc_matcher``.
 
-        if not target_title or not candidate_title:
-            return None
-        similarity = chapter_title_similarity(target_title, candidate_title)
-        target_ordinal = self._chapter_ordinal_from_title(target_title)
-        candidate_ordinal = self._chapter_ordinal_from_title(candidate_title)
-        if target_ordinal is not None and candidate_ordinal is not None:
-            ordinal_gap = abs(target_ordinal - candidate_ordinal)
-            # A mirror may number chapters across the whole book while the
-            # official TOC restarts at each volume. The TOC index bounds this
-            # name match before we use it as a snapshot or live candidate.
-            name_similarity = chapter_name_similarity(target_title, candidate_title)
-            if name_similarity >= 0.8:
-                return (0, name_similarity, ordinal_gap)
-            if similarity >= 0.75 and ordinal_gap <= 5:
-                return (1, similarity, ordinal_gap)
-            if ordinal_gap <= 2:
-                return (2, similarity, ordinal_gap)
-            return None
-        if similarity >= 0.75:
-            return (0, similarity, 0)
-        return None
+        A mirror may number chapters across the whole book while the official
+        TOC restarts at each volume. The TOC index bounds the name match before
+        it is used as a snapshot or live candidate.
+        """
+        from app.services.toc_matcher import candidate_title_match_rank
+
+        return candidate_title_match_rank(target_title, candidate_title)
 
     def _candidate_source_lag_info(
         self,
@@ -5891,24 +6352,10 @@ class AggregateProcessor:
         }
 
     def _chapter_ordinal_from_title(self, title: str) -> int | None:
-        """Extract the chapter ordinal, preferring the chapter marker.
+        """Extract the chapter ordinal; the rule lives in ``toc_matcher``."""
+        from app.services.toc_matcher import chapter_ordinal_from_title
 
-        Volume markers are only a fallback: for a title like
-        ``第一卷 第128章 决战`` the chapter number (128) is the ordinal callers
-        compare against the TOC index, while taking the volume number (1) would
-        make every chapter of a volume look identical.
-        """
-        from app.services.aggregate_alignment import _parse_chinese_number
-
-        text = str(title or "")
-        for pattern in (
-            r"第\s*([零〇一二两三四五六七八九十百千万\d]+)\s*[章节回话]",
-            r"第\s*([零〇一二两三四五六七八九十百千万\d]+)\s*[卷篇部集]",
-        ):
-            match = re.search(pattern, text)
-            if match:
-                return _parse_chinese_number(match.group(1))
-        return None
+        return chapter_ordinal_from_title(title)
 
     def _handle_processing_error(
         self,

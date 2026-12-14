@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -1797,3 +1798,482 @@ def test_max_book_concurrency_falls_back_to_one_on_lock_pressure():
         assert second["failedBooks"] == 2
 
     asyncio.run(scenario())
+
+
+# ── phase 5 (0.5.1): continuous collection wired into the main loop ──────────
+
+
+def _chapter_body(index):
+    return f"第{index}章正文。" + "雨落在青石板上，少年提灯出城。" * 25
+
+
+def _seed_official_preview(db_path, book_id, index, *, source_id="official_src"):
+    """Store a main-source *preview* so only a third-party full body upgrades it."""
+    import hashlib
+
+    full_body = _chapter_body(index)
+    preview = full_body[:80]
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO aggregate_source_snapshots
+                (aggregate_book_id, chapter_index, source_id, source_book_id,
+                 source_chapter_id, title, source_chapter_url, raw_content,
+                 clean_content, content_hash, word_count, classification,
+                 fetched_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'preview',
+                    datetime('now'), datetime('now'))
+            """,
+            (
+                book_id,
+                index,
+                source_id,
+                f"{source_id}:{book_id}",
+                f"{source_id}:ch{index}",
+                f"第{index}章",
+                preview,
+                preview,
+                hashlib.sha256(preview.encode("utf-8")).hexdigest(),
+                len(full_body),
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE aggregate_chapter_tasks SET source_word_count = ?
+            WHERE aggregate_book_id = ? AND chapter_index = ?
+            """,
+            (len(full_body), book_id, index),
+        )
+        conn.commit()
+    return full_body
+
+
+@pytest.mark.asyncio
+async def test_source_collector_sync_catalog_if_due_and_link_targets_to_local_aggregator(
+    tmp_path,
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.aggregate_processor import AggregateProcessor
+    from app.services.local_aggregator import LocalAggregator
+    from app.source_plugins.id_codec import decode_chapter_id
+
+    db_path, collector = _collector_fixture(tmp_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE aggregate_book_tasks SET primary_source_id = 'official_src'
+            WHERE aggregate_book_id = 'book-1'
+            """
+        )
+        conn.commit()
+    pending_target = _insert_inventory_chapter(db_path, "book-1", 1, status="pending")
+    preview_two = _insert_inventory_chapter(
+        db_path, "book-1", 2, status="fallback", preview_only=1, content_length=120
+    )
+    preview_three = _insert_inventory_chapter(
+        db_path, "book-1", 3, status="fallback", preview_only=1, content_length=120
+    )
+
+    # A plugin catalog exposes ``rawChapterUrl`` and no precomputed chapterId.
+    chapters = [
+        {"rawChapterUrl": f"https://example.test/raw/{index}", "title": f"第{index}章"}
+        for index in range(1, 4)
+    ]
+    toc_calls: list[tuple[str, str]] = []
+
+    async def fetch_toc(source_id, source_book_id):
+        toc_calls.append((source_id, source_book_id))
+        return {"chapters": chapters, "liveObserved": True}
+
+    now = datetime(2026, 8, 1, 0, 0, 0, tzinfo=timezone.utc)
+    first = await collector.sync_catalog_if_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_toc=fetch_toc,
+        catalog_check_minutes=360,
+        now=now,
+    )
+    assert first["ok"] is True
+    assert first["skipped"] is False
+    assert first["discovered"] == 3
+    assert first["unverifiedEntries"] == 0
+    assert len(toc_calls) == 1
+    with sqlite3.connect(db_path) as conn:
+        verified = conn.execute(
+            """
+            SELECT COUNT(*) FROM source_catalog_entries
+            WHERE stable_id_verified = 1 AND raw_url LIKE 'https://example.test/raw/%'
+            """
+        ).fetchone()[0]
+    assert verified == 3
+
+    # A catalog checked inside its own deadline issues no second request.
+    fresh = await collector.sync_catalog_if_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_toc=fetch_toc,
+        catalog_check_minutes=360,
+        now=now + timedelta(minutes=1),
+    )
+    assert fresh["skipped"] is True
+    assert fresh["reason"] == "catalog_fresh"
+    assert len(toc_calls) == 1
+
+    fetched: list[str] = []
+
+    async def fetch_chapter(entry):
+        fetched.append(entry["sourceChapterId"])
+        index = int(str(entry["rawUrl"]).rsplit("/", 1)[-1])
+        return {"content": _chapter_body(index), "isComplete": True}
+
+    collected = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch_chapter,
+        limit=2,
+        prioritize_unresolved=True,
+        now=now + timedelta(minutes=2),
+    )
+    assert collected["collected"] == 2
+    # The tail gap is served first: a plain ``raw_order ASC`` sweep would have
+    # spent this window on chapter 1 and never reached chapters 2/3.
+    assert [decode_chapter_id(item)[1] for item in fetched] == [
+        "https://example.test/raw/3",
+        "https://example.test/raw/2",
+    ]
+
+    link = collector.link_collected_versions_to_targets(
+        "book-1", now=now + timedelta(minutes=3)
+    )
+    assert link["linked"] == 2
+    assert link["targetsTouched"] == 2
+    assert link["unresolvedTargets"] == 3
+    again = collector.link_collected_versions_to_targets(
+        "book-1", now=now + timedelta(minutes=4)
+    )
+    assert again["linked"] == 0
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        bindings = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT target_chapter_id, source_id, match_basis, status,
+                       pending_generation, processed_generation,
+                       source_version_id
+                FROM target_chapter_bindings
+                WHERE aggregate_book_id = 'book-1'
+                ORDER BY target_chapter_id ASC
+                """
+            )
+        ]
+    assert [row["target_chapter_id"] for row in bindings] == [
+        preview_two,
+        preview_three,
+    ]
+    assert all(row["source_id"] == "source_a" for row in bindings)
+    assert all(
+        row["match_basis"] == "collector_catalog_match" for row in bindings
+    )
+    assert all(row["status"] == "pending" for row in bindings)
+    assert all(row["pending_generation"] == 1 for row in bindings)
+    assert all(row["source_version_id"] for row in bindings)
+
+    # The local aggregator now sees the collector versions and prefers a target
+    # with a fresh pending generation over an older gap with no candidate.
+    for index in (2, 3):
+        _seed_official_preview(db_path, "book-1", index)
+    aggregator = LocalAggregator(AggregateProcessor(db_path))
+    review = await aggregator.run_historical_review_batch(
+        "book-1",
+        now=now + timedelta(minutes=5),
+        budget_30m=10,
+        budget_daily=100,
+        apply_publish=False,
+    )
+    ordered = [item["chapterId"] for item in review["details"]]
+    assert ordered[:2] == [preview_two, preview_three]
+    assert ordered[-1] == pending_target
+    actions = {
+        item["chapterId"]: item["decision"]["action"] for item in review["details"]
+    }
+    selected = {
+        item["chapterId"]: item["decision"]["selectedSourceId"]
+        for item in review["details"]
+    }
+    assert actions[preview_two] == "publish_candidate"
+    assert actions[preview_three] == "publish_candidate"
+    assert selected[preview_two] == "source_a"
+    assert selected[preview_three] == "source_a"
+
+
+def _continuous_collection_fixture(tmp_path):
+    """A real processor plus a config-isolated db for the end-to-end pass."""
+    import json as _json
+
+    from app.storage.db import initialize_database
+
+    db_path = tmp_path / "continuous.db"
+    initialize_database(db_path)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / "app_config.json"
+    config_path.write_text(
+        _json.dumps(
+            {
+                "aggregate": {
+                    "contentWorkflow": {
+                        "autoAggregate": True,
+                        "processAggregateOnRead": True,
+                        "aggregateCheckIntervalMinutes": 10,
+                        "purifyMode": "conservative",
+                        "aiEnabled": False,
+                        "useSharedBookStorage": True,
+                        "sharedBookStorageDualWrite": False,
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    import app.core.app_config as _app_config_module
+
+    _app_config_module.APP_CONFIG_PATH = config_path
+    _app_config_module.AppConfig.reset()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO aggregate_book_tasks
+                (aggregate_book_id, name, author, primary_book_id,
+                 primary_source_id, aggregate_payload_json, status)
+            VALUES ('book-1', '持续采集测试书', '作者',
+                    'official_src:https://official.test/book/1', 'official_src',
+                    '{"name":"持续采集测试书","author":"作者","sources":[]}', 'active')
+            """
+        )
+        conn.executemany(
+            """
+            INSERT INTO aggregate_book_sources
+                (aggregate_book_id, source_id, source_book_id, role, enabled)
+            VALUES ('book-1', ?, ?, ?, ?)
+            """,
+            [
+                ("official_src", "official_src:book", "primary", 1),
+                ("source_a", "source_a:book", "candidate", 1),
+                ("source_b", "source_b:book", "candidate", 0),
+                ("qidian_com_web", "qidian_com_web:book", "candidate", 1),
+            ],
+        )
+        conn.commit()
+    return db_path
+
+
+@pytest.mark.asyncio
+async def test_scheduler_run_continuous_collection_pass_end_to_end_and_respects_disabled_flag(
+    tmp_path, monkeypatch
+):
+    from app.services.aggregate_processor import AggregateProcessor
+    from app.services.shared_book_scheduler import SharedBookScheduler
+    from app.services.source_collector import SourceCollector
+
+    db_path = _continuous_collection_fixture(tmp_path)
+    preview_two = _insert_inventory_chapter(
+        db_path, "book-1", 2, status="fallback", preview_only=1, content_length=120
+    )
+    preview_three = _insert_inventory_chapter(
+        db_path, "book-1", 3, status="fallback", preview_only=1, content_length=120
+    )
+    _insert_inventory_chapter(db_path, "book-1", 1, status="processed", content_length=1200)
+    for index in (2, 3):
+        _seed_official_preview(db_path, "book-1", index)
+
+    chapters = [
+        {"rawChapterUrl": f"https://example.test/raw/{index}", "title": f"第{index}章"}
+        for index in range(1, 4)
+    ]
+    toc_sources: list[str] = []
+
+    async def fetch_toc(source_id, source_book_id):
+        toc_sources.append(source_id)
+        return {"chapters": chapters, "liveObserved": True}
+
+    chapter_sources: list[str] = []
+
+    def build_chapter_fetcher(source_id):
+        async def fetch(entry):
+            chapter_sources.append(source_id)
+            index = int(str(entry["rawUrl"]).rsplit("/", 1)[-1])
+            return {"content": _chapter_body(index), "isComplete": True}
+
+        return fetch
+
+    processor = AggregateProcessor(db_path)
+    collector = SourceCollector(db_path=db_path, storage_root=tmp_path / "library")
+    scheduler = SharedBookScheduler(
+        processor=processor,
+        lock_service=FakeLockService(),
+        recovery_scanner=lambda: [],
+        source_map_service=FakeSourceMapService(),
+        enable_process_logging=False,
+        source_collector=collector,
+    )
+
+    # 1. The switch is off by default so no test or read-only deployment opens
+    #    upstream requests from the periodic loop.
+    assert scheduler.enable_continuous_collection is False
+    pass_calls: list[dict[str, object]] = []
+
+    async def fake_pass(**kwargs):
+        pass_calls.append(kwargs)
+        return {}
+
+    async def noop_periodic(**_kwargs):
+        return {"processedBooks": 0, "dueBooks": 0, "manualBooks": 0}
+
+    disabled_scheduler = SharedBookScheduler(
+        processor=processor,
+        lock_service=FakeLockService(),
+        recovery_scanner=lambda: [],
+        source_map_service=FakeSourceMapService(),
+        enable_process_logging=False,
+        source_collector=collector,
+    )
+    assert disabled_scheduler.enable_continuous_collection is False
+    disabled_calls: list[dict[str, object]] = []
+
+    async def disabled_pass(**kwargs):
+        disabled_calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(disabled_scheduler, "run_periodic_once", noop_periodic)
+    monkeypatch.setattr(
+        disabled_scheduler, "run_continuous_collection_pass", disabled_pass
+    )
+    stop_event = asyncio.Event()
+    disabled_task = asyncio.create_task(
+        disabled_scheduler.run_forever(stop_event, poll_seconds=0.01)
+    )
+    await asyncio.sleep(0.05)
+    stop_event.set()
+    await disabled_task
+    assert disabled_calls == []
+
+    enabled_scheduler = SharedBookScheduler(
+        processor=processor,
+        lock_service=FakeLockService(),
+        recovery_scanner=lambda: [],
+        source_map_service=FakeSourceMapService(),
+        enable_process_logging=False,
+        source_collector=collector,
+    )
+    enabled_scheduler.enable_continuous_collection = True
+    enabled_calls: list[dict[str, object]] = []
+
+    async def record_pass(**kwargs):
+        enabled_calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(enabled_scheduler, "run_periodic_once", noop_periodic)
+    monkeypatch.setattr(
+        enabled_scheduler, "run_continuous_collection_pass", record_pass
+    )
+    stop_event = asyncio.Event()
+    enabled_task = asyncio.create_task(
+        enabled_scheduler.run_forever(stop_event, poll_seconds=0.01)
+    )
+    await asyncio.sleep(0.05)
+    stop_event.set()
+    await enabled_task
+    assert enabled_calls
+
+    # 2. One explicit pass runs the whole closed loop.
+    result = await scheduler.run_continuous_collection_pass(
+        book_ids=["book-1"],
+        force_catalog_sync=True,
+        per_source_limit=6,
+        fetch_toc=fetch_toc,
+        fetch_chapter=build_chapter_fetcher,
+    )
+
+    assert result["processedBooks"] == 1
+    # The primary mirror, the disabled source and the official plugin are all
+    # skipped: only the third-party candidate is collected.
+    assert toc_sources == ["source_a"]
+    assert set(chapter_sources) == {"source_a"}
+    assert result["catalogsSynced"] == 1
+    assert result["chaptersCollected"] == 3
+    assert result["versionsLinked"] == 2
+    assert result["targetsApplied"] == 2
+    entry = result["books"][0]
+    assert entry["skipped"] is False
+    assert [item["sourceId"] for item in entry["sources"]] == ["source_a"]
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        bindings = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT target_chapter_id, source_id, match_basis, pending_generation
+                FROM target_chapter_bindings
+                WHERE aggregate_book_id = 'book-1'
+                ORDER BY target_chapter_id ASC
+                """
+            )
+        ]
+        versions = conn.execute(
+            "SELECT COUNT(*) FROM source_chapter_versions"
+        ).fetchone()[0]
+        entries = conn.execute(
+            "SELECT COUNT(*) FROM source_catalog_entries"
+        ).fetchone()[0]
+    assert [row["target_chapter_id"] for row in bindings] == [
+        preview_two,
+        preview_three,
+    ]
+    assert all(row["match_basis"] == "collector_catalog_match" for row in bindings)
+    assert all(row["pending_generation"] >= 1 for row in bindings)
+    assert versions == 3
+    assert entries == 3
+
+    # The preview was replaced by the collected full body, not just relinked.
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        upgraded = {
+            row["chapter_id"]: dict(row)
+            for row in conn.execute(
+                """
+                SELECT chapter_id, preview_only, content_length, status
+                FROM aggregate_chapter_tasks
+                WHERE aggregate_book_id = 'book-1'
+                """
+            )
+        }
+    for chapter_id in (preview_two, preview_three):
+        row = upgraded[chapter_id]
+        assert int(row["preview_only"] or 0) == 0
+        assert int(row["content_length"] or 0) > 200
+        assert row["status"] in ("processed", "fallback")
+
+    # 3. A busy lease skips the book instead of blocking the pass.
+    busy_lock = FakeLockService()
+    busy_lock.active.add("book-1")
+    busy_scheduler = SharedBookScheduler(
+        processor=processor,
+        lock_service=busy_lock,
+        recovery_scanner=lambda: [],
+        source_map_service=FakeSourceMapService(),
+        enable_process_logging=False,
+        source_collector=collector,
+    )
+    busy = await busy_scheduler.run_continuous_collection_pass(book_ids=["book-1"])
+    assert busy["processedBooks"] == 0
+    assert busy["books"] == [
+        {"bookId": "book-1", "skipped": True, "reason": "lock_busy"}
+    ]
