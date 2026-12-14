@@ -39,6 +39,7 @@ class SearchJobService:
         limit: int | None = None,
         source_ids: list[str] | None = None,
         search_mode: str = "source",
+        isolation_scope: str = "",
     ) -> SearchJob:
         """Create a search job.  Always starts a live search.
 
@@ -46,7 +47,12 @@ class SearchJobService:
         "aggregate" for AI aggregate mode.
         """
         return self._coordinator.submit(
-            keyword, page, source_ids, limit, search_mode=search_mode
+            keyword,
+            page,
+            source_ids,
+            limit,
+            search_mode=search_mode,
+            isolation_scope=isolation_scope,
         )
 
     def schedule_job(self, job_id: str) -> None:
@@ -86,9 +92,23 @@ class SearchJobService:
         return self._coordinator.cancel_job(job_id)
 
     def find_active_job(
-        self, keyword: str, page: int = 1, source_ids: list[str] | None = None
+        self,
+        keyword: str,
+        page: int = 1,
+        source_ids: list[str] | None = None,
+        *,
+        limit: int | None = None,
+        search_mode: str = "source",
+        isolation_scope: str = "",
     ) -> SearchJob | None:
-        return self._coordinator.find_active_job(keyword, page, source_ids)
+        return self._coordinator.find_active_job(
+            keyword,
+            page,
+            source_ids,
+            limit=limit,
+            search_mode=search_mode,
+            isolation_scope=isolation_scope,
+        )
 
     # ------------------------------------------------------------------
     # Session access (new model)
@@ -103,10 +123,46 @@ class SearchJobService:
         job_id: str,
         base_api: str | None = None,
         include_official_sources: bool = True,
+        reading_author_match: bool = False,
+        include_library_injection: bool = True,
     ) -> dict | None:
         """Render a session into the API response shape with merged items."""
         return self._coordinator.session_snapshot(
-            job_id, base_api, include_official_sources
+            job_id,
+            base_api,
+            include_official_sources,
+            reading_author_match=reading_author_match,
+            include_library_injection=include_library_injection,
+        )
+
+    def reading_visible_items(
+        self,
+        job_id: str,
+        *,
+        base_api: str | None = None,
+        include_official_sources: bool = False,
+    ) -> list[dict]:
+        """Reading-only items without library injection."""
+        return self._coordinator.reading_visible_items(
+            job_id,
+            base_api=base_api,
+            include_official_sources=include_official_sources,
+        )
+
+    def query_fresh_cached_third_party_books(
+        self,
+        keyword: str,
+        *,
+        allowed_source_ids: set[str] | list[str],
+        base_api: str = "",
+        limit: int = 20,
+    ) -> list[dict]:
+        """Read-only fresh cache recall, re-scored for the current keyword."""
+        return self._coordinator.query_fresh_cached_third_party_books(
+            keyword,
+            allowed_source_ids=allowed_source_ids,
+            base_api=base_api,
+            limit=limit,
         )
 
     # ------------------------------------------------------------------

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any
@@ -215,13 +217,25 @@ class SharedBookStorage:
             item_index = int(item.get("index", 0) or 0)
             if item_index <= 0 or item_index == chapter_index:
                 continue
+            # A new-format entry already carries the derived counters, so
+            # replacing one chapter never opens the other 1700+ bodies.
+            if self._chapter_entry_is_self_describing(item):
+                continue
             file_name = str(item.get("file", "") or "").strip()
             if not file_name:
                 continue
             try:
-                chapter_traces[item_index] = self.parse_trace_block((book_dir / file_name).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                markdown = (book_dir / file_name).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
                 continue
+            try:
+                trace = self.parse_trace_block(markdown)
+            except ValueError:
+                trace = {}
+            # Migrate the legacy entry in place so the next update is read-free.
+            item.update(self._chapter_entry_fields_from_markdown(item, markdown, trace))
+            if trace:
+                chapter_traces[item_index] = trace
 
         self.atomic_write_json(chapter_index_path, payload)
         rebuilt_metadata = self.rebuild_metadata_summary(
@@ -241,7 +255,48 @@ class SharedBookStorage:
         normalized.setdefault("sourceChapterId", "")
         normalized.setdefault("alignedWith", "")
         normalized.setdefault("alignmentScore", None)
+        for key in ("previewOnly", "proofreadComplete"):
+            # Absent stays absent: old indexes are migrated by reading the body
+            # once, and a missing flag must never be faked as full text.
+            if normalized.get(key) is not None:
+                normalized[key] = bool(normalized[key])
+        if normalized.get("publishVersion") is not None:
+            normalized["publishVersion"] = int(normalized["publishVersion"] or 0)
+        if normalized.get("finalContentHash") is not None:
+            normalized["finalContentHash"] = str(normalized["finalContentHash"] or "")
+        if normalized.get("contentLength") is not None:
+            normalized["contentLength"] = int(normalized["contentLength"] or 0)
         return normalized
+
+    @staticmethod
+    def _chapter_entry_is_self_describing(entry: dict[str, Any]) -> bool:
+        """True when an index entry carries everything the summary recomputes."""
+        status = str(entry.get("status", "") or "").strip()
+        return bool(status) and entry.get("previewOnly") is not None
+
+    def _chapter_entry_fields_from_markdown(
+        self,
+        entry: dict[str, Any],
+        markdown: str,
+        trace: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Derive index counters from one chapter body so they can be cached."""
+        body, _, _ = str(markdown or "").partition(f"<!-- {TRACE_BEGIN}")
+        title = str(entry.get("title", "") or "")
+        fields: dict[str, Any] = {
+            "contentLength": len(body.replace(f"# {title}", "", 1).strip())
+        }
+        if "previewOnly" in trace or "previewOnly" in entry:
+            fields["previewOnly"] = bool(
+                trace.get("previewOnly", entry.get("previewOnly", False))
+            )
+        if "proofreadComplete" in trace:
+            fields["proofreadComplete"] = bool(trace["proofreadComplete"])
+        if "publishVersion" in trace:
+            fields["publishVersion"] = int(trace.get("publishVersion") or 0)
+        if "finalContentHash" in trace:
+            fields["finalContentHash"] = str(trace.get("finalContentHash") or "")
+        return fields
 
     def render_trace_block(self, trace_payload: dict[str, Any]) -> str:
         payload = json.dumps(trace_payload or {}, ensure_ascii=False, indent=2)
@@ -363,13 +418,16 @@ class SharedBookStorage:
                 readable_count += 1
             if status in CHAPTER_STATUS_FAILED:
                 failed_count += 1
-            if status == "proofread_complete":
+            if status == "proofread_complete" or bool(item.get("proofreadComplete")):
                 proofread_complete_count += 1
             if status == "suspect":
                 suspect_count += 1
 
             trace = chapter_traces.get(chapter_index)
-            preview_only = bool((trace or {}).get("previewOnly"))
+            if item.get("previewOnly") is not None:
+                preview_only = bool(item.get("previewOnly"))
+            else:
+                preview_only = bool((trace or {}).get("previewOnly"))
             if status in CHAPTER_STATUS_PREVIEW or preview_only:
                 preview_count += 1
 
@@ -556,6 +614,463 @@ class SharedBookStorage:
             except OSError:
                 pass
         return removed
+
+    def versioned_chapter_file_name(
+        self,
+        *,
+        chapter_index: int,
+        publish_version: int,
+        content_hash: str,
+    ) -> str:
+        """Immutable file name for one published chapter version."""
+        return (
+            f"{int(chapter_index):04d}.v{int(publish_version)}."
+            f"{str(content_hash or '')[:8]}.md"
+        )
+
+    def prepare_immutable_chapter_file(
+        self,
+        *,
+        book_dir: Path,
+        chapter_index: int,
+        title: str,
+        publish_version: int,
+        body: str,
+        trace_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Write a new version file without ever overwriting an older one.
+
+        The bytes are read back and re-hashed before the caller may register
+        the publication, so a torn write can never be committed.
+        """
+        markdown = self.render_chapter_markdown(
+            title=title, body=body, trace_payload=trace_payload
+        )
+        final_hash = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+        file_name = self.versioned_chapter_file_name(
+            chapter_index=chapter_index,
+            publish_version=publish_version,
+            content_hash=final_hash,
+        )
+        chapters_dir = Path(book_dir) / "chapters"
+        target = chapters_dir / file_name
+        if target.exists():
+            existing_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+            if existing_hash != final_hash:
+                raise IOError(
+                    f"immutable chapter file already exists with different content: {target}"
+                )
+        else:
+            self._atomic_write_text(target, markdown)
+        written_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+        if written_hash != final_hash:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            raise IOError(f"immutable chapter file failed hash verification: {target}")
+        return {
+            "file": f"chapters/{file_name}",
+            "filePath": str(target),
+            "finalContentHash": final_hash,
+            "contentLength": len(str(body or "").strip()),
+            "publishVersion": int(publish_version),
+        }
+
+    def register_chapter_publication(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        operation_id: str,
+        aggregate_book_id: str,
+        chapter_index: int,
+        target_chapter_id: str,
+        expected_publish_version: int,
+        new_publish_version: int,
+        old_file: str,
+        new_file: str,
+        old_hash: str,
+        new_hash: str,
+        old_status: str,
+        new_status: str,
+        preview_only: bool,
+        allow_overwrite_manual: bool = False,
+    ) -> dict[str, Any]:
+        """Reserve one publication before the index is swapped."""
+        rows = conn.execute(
+            """
+            SELECT chapter_id, manual_supplement
+            FROM aggregate_chapter_tasks
+            WHERE aggregate_book_id = ? AND chapter_index = ?
+            """,
+            (aggregate_book_id, int(chapter_index)),
+        ).fetchall()
+        if len(rows) > 1:
+            return {"registered": False, "reason": "position_conflict"}
+        if rows and not allow_overwrite_manual and int(rows[0][1] or 0):
+            return {"registered": False, "reason": "manual_protected"}
+        committed = conn.execute(
+            """
+            SELECT new_publish_version FROM chapter_publication_journal
+            WHERE aggregate_book_id = ? AND chapter_index = ? AND state = 'committed'
+            ORDER BY new_publish_version DESC
+            LIMIT 1
+            """,
+            (aggregate_book_id, int(chapter_index)),
+        ).fetchone()
+        current_version = int((committed or [0])[0] or 0)
+        if current_version and current_version != int(expected_publish_version):
+            return {"registered": False, "reason": "version_conflict"}
+        conn.execute(
+            """
+            INSERT INTO chapter_publication_journal (
+                operation_id, aggregate_book_id, chapter_index, target_chapter_id,
+                state, old_file, new_file, old_publish_version, new_publish_version,
+                old_hash, new_hash, old_status, new_status, preview_only, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, 'registered', ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')
+            )
+            ON CONFLICT(operation_id) DO UPDATE SET
+                state = 'registered', updated_at = datetime('now')
+            """,
+            (
+                operation_id,
+                aggregate_book_id,
+                int(chapter_index),
+                target_chapter_id or "",
+                old_file or "",
+                new_file or "",
+                int(expected_publish_version or 0),
+                int(new_publish_version or 0),
+                old_hash or "",
+                new_hash or "",
+                old_status or "",
+                new_status or "",
+                1 if preview_only else 0,
+            ),
+        )
+        return {"registered": True, "operationId": operation_id}
+
+    def commit_chapter_index_atomic(
+        self,
+        *,
+        conn: sqlite3.Connection,
+        operation_id: str,
+        aggregate_book_id: str,
+        book_dir: Path,
+        metadata_payload: dict[str, Any],
+        entry: dict[str, Any],
+        chapter_trace: dict[str, Any],
+        lease: Any = None,
+    ) -> dict[str, Any]:
+        """Swap the index only after the new file verifies, then project it."""
+        from app.services.shared_book_lock import SharedBookLockError
+
+        journal = conn.execute(
+            """
+            SELECT new_file, new_hash, new_publish_version, preview_only, chapter_index
+            FROM chapter_publication_journal
+            WHERE operation_id = ?
+            """,
+            (operation_id,),
+        ).fetchone()
+        if not journal:
+            raise ValueError(f"publication journal entry not found: {operation_id}")
+        new_file = str(journal[0] or "")
+        new_hash = str(journal[1] or "")
+        new_version = int(journal[2] or 0)
+        preview_only = bool(journal[3])
+        chapter_index = int(journal[4] or 0)
+
+        if lease is not None and not lease.can_write:
+            conn.execute(
+                """
+                UPDATE chapter_publication_journal
+                SET state = 'aborted', updated_at = datetime('now')
+                WHERE operation_id = ?
+                """,
+                (operation_id,),
+            )
+            raise SharedBookLockError(
+                f"shared-book lease for '{aggregate_book_id}' is no longer writable"
+            )
+
+        target_path = Path(book_dir) / new_file if new_file else None
+        if target_path is None or not target_path.is_file():
+            conn.execute(
+                """
+                UPDATE chapter_publication_journal
+                SET state = 'aborted', updated_at = datetime('now')
+                WHERE operation_id = ?
+                """,
+                (operation_id,),
+            )
+            raise ValueError(f"published chapter file is missing: {new_file}")
+        actual_hash = hashlib.sha256(target_path.read_bytes()).hexdigest()
+        if new_hash and actual_hash != new_hash:
+            conn.execute(
+                """
+                UPDATE chapter_publication_journal
+                SET state = 'aborted', updated_at = datetime('now')
+                WHERE operation_id = ?
+                """,
+                (operation_id,),
+            )
+            raise ValueError(
+                f"published chapter file failed hash verification: {new_file}"
+            )
+
+        entry_payload = dict(entry)
+        entry_payload["file"] = new_file
+        entry_payload["publishVersion"] = new_version
+        entry_payload["finalContentHash"] = new_hash
+        entry_payload["previewOnly"] = preview_only
+        entry_payload["contentLength"] = int(entry_payload.get("contentLength", 0) or 0)
+        self.update_chapter_index_entry(
+            chapter_index_path=Path(book_dir) / "chapter_index.json",
+            metadata_path=Path(book_dir) / "metadata.json",
+            metadata_payload=metadata_payload,
+            entry=entry_payload,
+            chapter_trace=chapter_trace,
+        )
+
+        projection = (
+            str(target_path),
+            1 if preview_only else 0,
+            int(entry_payload.get("contentLength", 0) or 0),
+            str(entry_payload.get("status", "") or ""),
+        )
+        target_chapter_id = str(
+            entry_payload.get("chapterId", "") or entry.get("chapterId", "") or ""
+        )
+        if target_chapter_id:
+            conn.execute(
+                """
+                UPDATE aggregate_chapter_tasks
+                SET content_file_path = ?, preview_only = ?, content_length = ?,
+                    status = ?, updated_at = datetime('now')
+                WHERE chapter_id = ? AND aggregate_book_id = ?
+                """,
+                (*projection, target_chapter_id, aggregate_book_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE aggregate_chapter_tasks
+                SET content_file_path = ?, preview_only = ?, content_length = ?,
+                    status = ?, updated_at = datetime('now')
+                WHERE aggregate_book_id = ? AND chapter_index = ?
+                """,
+                (*projection, aggregate_book_id, chapter_index),
+            )
+        conn.execute(
+            """
+            UPDATE chapter_publication_journal
+            SET state = 'committed', updated_at = datetime('now')
+            WHERE operation_id = ?
+            """,
+            (operation_id,),
+        )
+        return {
+            "committed": True,
+            "file": new_file,
+            "filePath": str(target_path),
+            "publishVersion": new_version,
+            "finalContentHash": new_hash,
+        }
+
+    def recover_pending_publications(
+        self,
+        *,
+        db_path: Path,
+        book_dir: Path,
+        aggregate_book_id: str,
+    ) -> dict[str, Any]:
+        """Finish or roll back publications interrupted mid-flight.
+
+        Idempotent: a second run over the same book reports zero changes.
+        """
+        summary: dict[str, Any] = {
+            "committed": 0,
+            "aborted": 0,
+            "rolledBack": 0,
+            "cleanedFiles": [],
+        }
+        book_dir = Path(book_dir)
+        chapter_index_path = book_dir / "chapter_index.json"
+        try:
+            index_payload = self._read_json(chapter_index_path) or {}
+        except (OSError, ValueError):
+            index_payload = {}
+        entries = index_payload.get("chapters")
+        if not isinstance(entries, list):
+            entries = []
+        by_index: dict[int, dict[str, Any]] = {
+            int(item.get("index", 0) or 0): item
+            for item in entries
+            if isinstance(item, dict)
+        }
+        index_changed = False
+        referenced_files = {
+            str(item.get("file", "") or "")
+            for item in entries
+            if isinstance(item, dict)
+        }
+
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT * FROM chapter_publication_journal
+                WHERE aggregate_book_id = ? AND state IN ('prepared', 'registered')
+                ORDER BY created_at ASC
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+            for row in rows:
+                operation_id = str(row["operation_id"])
+                chapter_index = int(row["chapter_index"] or 0)
+                new_file = str(row["new_file"] or "")
+                new_hash = str(row["new_hash"] or "")
+                old_file = str(row["old_file"] or "")
+                old_hash = str(row["old_hash"] or "")
+                preview_only = bool(row["preview_only"])
+                index_entry = by_index.get(chapter_index)
+                index_file = str((index_entry or {}).get("file", "") or "")
+                new_path = book_dir / new_file if new_file else None
+                new_ok = bool(
+                    new_path
+                    and new_path.is_file()
+                    and (
+                        not new_hash
+                        or hashlib.sha256(new_path.read_bytes()).hexdigest() == new_hash
+                    )
+                )
+
+                if index_file != new_file:
+                    # Case A: the index still points at the old version.
+                    conn.execute(
+                        """
+                        UPDATE chapter_publication_journal
+                        SET state = 'aborted', updated_at = datetime('now')
+                        WHERE operation_id = ?
+                        """,
+                        (operation_id,),
+                    )
+                    summary["aborted"] += 1
+                    if (
+                        new_path
+                        and new_path.is_file()
+                        and new_file not in referenced_files
+                    ):
+                        try:
+                            new_path.unlink()
+                            summary["cleanedFiles"].append(str(new_path))
+                        except OSError:
+                            pass
+                    continue
+
+                if new_ok:
+                    # Case B: the index is already swapped; finish the projection.
+                    target_chapter_id = str(row["target_chapter_id"] or "")
+                    projection = (
+                        str(new_path),
+                        1 if preview_only else 0,
+                        int((index_entry or {}).get("contentLength", 0) or 0),
+                        str(row["new_status"] or ""),
+                    )
+                    if target_chapter_id:
+                        conn.execute(
+                            """
+                            UPDATE aggregate_chapter_tasks
+                            SET content_file_path = ?, preview_only = ?,
+                                content_length = ?, status = ?,
+                                updated_at = datetime('now')
+                            WHERE chapter_id = ? AND aggregate_book_id = ?
+                            """,
+                            (*projection, target_chapter_id, aggregate_book_id),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE aggregate_chapter_tasks
+                            SET content_file_path = ?, preview_only = ?,
+                                content_length = ?, status = ?,
+                                updated_at = datetime('now')
+                            WHERE aggregate_book_id = ? AND chapter_index = ?
+                            """,
+                            (*projection, aggregate_book_id, chapter_index),
+                        )
+                    conn.execute(
+                        """
+                        UPDATE chapter_publication_journal
+                        SET state = 'committed', updated_at = datetime('now')
+                        WHERE operation_id = ?
+                        """,
+                        (operation_id,),
+                    )
+                    summary["committed"] += 1
+                    continue
+
+                # Case C: the index points at a broken new file. Restore the old
+                # version only when its bytes can still be verified.
+                old_path = book_dir / old_file if old_file else None
+                old_ok = bool(
+                    old_path
+                    and old_path.is_file()
+                    and (
+                        not old_hash
+                        or hashlib.sha256(old_path.read_bytes()).hexdigest() == old_hash
+                    )
+                )
+                if index_entry is not None:
+                    if old_ok:
+                        restored = dict(index_entry)
+                        restored["file"] = old_file
+                        restored["publishVersion"] = int(
+                            row["old_publish_version"] or 0
+                        )
+                        restored["status"] = str(row["old_status"] or "")
+                        restored["previewOnly"] = self._read_preview_flag(old_path)
+                        index_entry.clear()
+                        index_entry.update(restored)
+                    else:
+                        index_entry.update(
+                            {"file": None, "status": "failed", "previewOnly": True}
+                        )
+                    index_changed = True
+                conn.execute(
+                    """
+                    UPDATE chapter_publication_journal
+                    SET state = 'rolled_back', updated_at = datetime('now')
+                    WHERE operation_id = ?
+                    """,
+                    (operation_id,),
+                )
+                summary["rolledBack"] += 1
+
+            if index_changed:
+                index_payload["chapters"] = entries
+                self.atomic_write_json(chapter_index_path, index_payload)
+            conn.commit()
+
+        for tmp_path in book_dir.rglob("*.tmp"):
+            try:
+                tmp_path.unlink()
+                summary["cleanedFiles"].append(str(tmp_path))
+            except OSError:
+                pass
+        return summary
+
+    def _read_preview_flag(self, chapter_path: Path | None) -> bool:
+        """Never promote a preview body to full text on rollback."""
+        if chapter_path is None:
+            return True
+        try:
+            trace = self.parse_trace_block(chapter_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return True
+        return bool(trace.get("previewOnly", True))
 
     def check_chapter_traces(
         self,

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import html
 import re
 import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode, urlparse
 
 REVIEW_CACHE_TTL_SECONDS = 600
@@ -29,25 +30,67 @@ class ChapterReviewCache:
     def __init__(self) -> None:
         self._items: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
-    def get(self, chapter_id: str) -> dict[str, Any] | None:
-        cached = self._items.get(chapter_id)
+    @staticmethod
+    def _normalize_key(key: Any) -> str:
+        """Keep plain chapter ids untouched; join composite keys stably."""
+        if isinstance(key, str):
+            return key
+        if isinstance(key, tuple):
+            return "\x1f".join(str(part) for part in key)
+        return str(key)
+
+    def get(self, chapter_id: Any) -> dict[str, Any] | None:
+        normalized = self._normalize_key(chapter_id)
+        cached = self._items.get(normalized)
         if cached is None:
             return None
         created_at, payload = cached
         if time.monotonic() - created_at >= REVIEW_CACHE_TTL_SECONDS:
-            self._items.pop(chapter_id, None)
+            self._items.pop(normalized, None)
             return None
-        self._items.move_to_end(chapter_id)
+        self._items.move_to_end(normalized)
         return copy.deepcopy(payload)
 
-    def set(self, chapter_id: str, payload: dict[str, Any]) -> None:
-        self._items[chapter_id] = (time.monotonic(), copy.deepcopy(payload))
-        self._items.move_to_end(chapter_id)
+    def set(self, chapter_id: Any, payload: dict[str, Any]) -> None:
+        normalized = self._normalize_key(chapter_id)
+        self._items[normalized] = (time.monotonic(), copy.deepcopy(payload))
+        self._items.move_to_end(normalized)
         while len(self._items) > REVIEW_CACHE_MAX_ITEMS:
             self._items.popitem(last=False)
 
+    def clear(self) -> None:
+        self._items.clear()
+
+
+class AsyncSingleFlight:
+    """Coalesce concurrent identical loads into one in-flight task.
+
+    Every caller receives its own deep copy, so one caller mutating a payload
+    cannot corrupt another's view. The entry is removed by the task's own
+    done-callback, which also covers factory exceptions and caller cancels.
+    """
+
+    def __init__(self) -> None:
+        self._inflight: dict[Any, asyncio.Task] = {}
+
+    async def do(self, key: Any, factory: Callable[[], Awaitable[Any]]) -> Any:
+        task = self._inflight.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(factory())
+            self._inflight[key] = task
+
+            def _cleanup(finished: asyncio.Task, *, flight_key: Any = key) -> None:
+                if self._inflight.get(flight_key) is finished:
+                    self._inflight.pop(flight_key, None)
+
+            task.add_done_callback(_cleanup)
+        return copy.deepcopy(await asyncio.shield(task))
+
 
 chapter_review_cache = ChapterReviewCache()
+chapter_review_single_flight = AsyncSingleFlight()
+review_reply_cache = ChapterReviewCache()
+review_reply_single_flight = AsyncSingleFlight()
 
 
 def _review_id(review: dict[str, Any]) -> str:

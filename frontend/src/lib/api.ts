@@ -55,6 +55,95 @@ export interface LibraryBookSettingsResponse {
   policyChanged?: boolean
 }
 
+export interface CrossPositionRecoverySummary {
+  eligibleCount: number
+  ineligibleCount: number
+  remainingEligibleCount: number
+  maxBatchSize: number
+  reviewedTargets: number
+}
+
+export interface CrossPositionRecoverySupportingSource {
+  sourceId: string
+  sourceName?: string
+  oldIndex?: number
+  offset?: number
+}
+
+export interface CrossPositionRecoveryEligibleItem {
+  targetIndex: number
+  chapterId: string
+  title: string
+  primarySourceChapterId: string
+  officialWordCount: number
+  officialPreviewLength: number
+  beforeHash: string
+  afterHash: string
+  selectedSourceId: string
+  selectedSourceBookId: string
+  selectedSourceChapterId: string
+  selectedOldIndex: number
+  offset: number
+  supportingSources: CrossPositionRecoverySupportingSource[]
+  supportingSourceCount: number
+  contentLength: number
+}
+
+export interface CrossPositionRecoveryIneligibleItem {
+  targetIndex: number
+  title: string
+  chapterId?: string
+  reasons: string[]
+}
+
+export interface CrossPositionRecoveryWarning {
+  code: string
+  message: string
+}
+
+export interface CrossPositionRecoveryPreview {
+  readOnly: boolean
+  bookId: string
+  window: number
+  maxBatchSize: number
+  summary: CrossPositionRecoverySummary
+  eligibleItems: CrossPositionRecoveryEligibleItem[]
+  ineligibleItems: CrossPositionRecoveryIneligibleItem[]
+  warnings: CrossPositionRecoveryWarning[]
+}
+
+export interface CrossPositionRecoveryApplyItem {
+  targetIndex: number
+  chapterId: string
+  title: string
+  selectedSourceId: string
+  contentLength: number
+  contentFilePath?: string
+}
+
+export interface CrossPositionRecoverySkippedItem {
+  targetIndex: number
+  title?: string
+  reasons: string[]
+}
+
+export interface CrossPositionRecoveryApplyResult {
+  batchId: string
+  bookId: string
+  appliedCount: number
+  skippedCount: number
+  applied: CrossPositionRecoveryApplyItem[]
+  skipped: CrossPositionRecoverySkippedItem[]
+  summary: CrossPositionRecoverySummary
+}
+
+export interface CrossPositionRecoveryRollbackResult {
+  batchId: string
+  bookId: string
+  restoredCount: number
+  alreadyRolledBack: boolean
+}
+
 export interface FirstReadableChapter {
   chapterId: string
   chapterIndex: number
@@ -472,18 +561,49 @@ export const api = {
   processLibraryBookChapter: (bookId: string, chapterId: string): Promise<any> =>
     fetchJson(`/library-books/${bookId}/chapters/${chapterId}/process`, { method: "POST" }),
   scanManualChapterCandidates: (bookId: string, chapterId: string): Promise<any> =>
-    fetchJson(`/library-books/${bookId}/chapters/${chapterId}/manual-candidates/scan`, { method: "POST" }),
+    fetchJson(`/library-books/${bookId}/chapters/${chapterId}/manual-candidates/scan`, {
+      method: "POST",
+      body: JSON.stringify({ localOnly: true }),
+    }),
+  refreshManualChapterCandidates: (bookId: string, chapterId: string): Promise<any> =>
+    fetchJson(`/library-books/${bookId}/chapters/${chapterId}/manual-candidates/refresh`, { method: "POST" }),
   applyManualChapterCandidate: (
     bookId: string,
     chapterId: string,
-    payload: { sourceId: string; sourceChapterId: string },
+    payload: { sourceId: string; sourceChapterId: string; expectedContentHash?: string },
   ): Promise<any> =>
     fetchJson(`/library-books/${bookId}/chapters/${chapterId}/manual-candidates/apply`, {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ localOnly: true, ...payload }),
     }),
   chapter: (chapterId: string): Promise<any> =>
     fetchJson(`/chapter/${encodeURIComponent(chapterId)}`),
+  previewCrossPositionRecovery: (
+    bookId: string,
+    params?: { window?: number; maxBatchSize?: number },
+  ): Promise<CrossPositionRecoveryPreview> => {
+    const search = new URLSearchParams()
+    if (params?.window != null) search.set("window", String(params.window))
+    if (params?.maxBatchSize != null) search.set("maxBatchSize", String(params.maxBatchSize))
+    const qs = search.toString()
+    return fetchJson(`/library-books/${bookId}/cross-position-recovery/preview${qs ? `?${qs}` : ""}`)
+  },
+  applyCrossPositionRecovery: (
+    bookId: string,
+    payload: { targetIndexes: number[]; expectedHashes?: Record<string, string>; window?: number },
+  ): Promise<CrossPositionRecoveryApplyResult> =>
+    fetchJson(`/library-books/${bookId}/cross-position-recovery/apply`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rollbackCrossPositionRecovery: (
+    bookId: string,
+    payload: { batchId: string },
+  ): Promise<CrossPositionRecoveryRollbackResult> =>
+    fetchJson(`/library-books/${bookId}/cross-position-recovery/rollback`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   pauseLibraryBook: (bookId: string): Promise<any> =>
     fetchJson(`/library-books/${bookId}/pause`, { method: "POST" }),
   resumeLibraryBook: (bookId: string): Promise<any> =>

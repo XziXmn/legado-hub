@@ -403,6 +403,7 @@ def _load_shared_library_book_summary(book_id: str, *, admin_view: bool = False)
         payload["currentPolicyVersion"] = int(book.get("currentPolicyVersion", 1) or 1)
         payload["intervalMinutes"] = payload["processingSettings"]["updateIntervalMinutes"]
         payload["payload"] = library_books_service.load_payload(book_id)
+        payload["diagnostics"] = library_books_service.build_book_diagnostics(book_id)
     return payload
 
 
@@ -740,7 +741,11 @@ async def _reprocess_library_book_chapter(book_id: str, chapter_id: str) -> dict
     # 必须在主事件循环 await：asyncio.run 会新建循环，导致绑定在主循环上的
     # PluginScheduler 信号量/浏览器桥接报 "bound to a different event loop"。
     catalog = BookCatalog()
-    result = await processor._process_chapter(catalog, chapter_payload)
+    # 管理员显式点「处理本章」：允许解除人工保护并跳过暂停/归档写入拦截。
+    result = await processor._process_chapter(
+        catalog,
+        {**chapter_payload, "allowOverwriteManual": True, "enforceActiveBook": False},
+    )
     return {"ok": True, "bookId": book_id, "chapterId": chapter_id, "result": result}
 
 
@@ -2895,6 +2900,158 @@ def get_library_book_admin(request: Request, book_id: str):
     return payload
 
 
+@console_route("get", "/library-books/{book_id}/audit")
+def get_library_book_audit(request: Request, book_id: str):
+    """Read-only identity/coverage inventory; never mutates the book."""
+    auth_service.require_admin(request)
+    from app.services.aggregation_audit import audit_aggregate_book
+
+    return audit_aggregate_book(book_id)
+
+
+@console_route("get", "/library-books/{book_id}/cross-position-diagnosis")
+def get_library_book_cross_position_diagnosis(
+    request: Request, book_id: str, window: int = 10
+):
+    """Read-only cross-position mismatch diagnosis; never mutates the book."""
+    auth_service.require_admin(request)
+    from app.services.cross_position_locator import diagnose_book_cross_position
+
+    safe_window = max(1, min(int(window or 10), 50))
+    try:
+        return diagnose_book_cross_position(
+            aggregate_book_id=book_id, window=safe_window
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="书籍不存在")
+
+
+@console_route("get", "/library-books/{book_id}/cross-position-recovery/preview")
+def preview_library_book_cross_position_recovery(
+    request: Request,
+    book_id: str,
+    window: int = 10,
+    maxBatchSize: int = 10,
+):
+    """Read-only recovery preview; never writes the database or chapter files."""
+    auth_service.require_admin(request)
+    from app.services.cross_position_locator import preview_cross_position_recovery
+
+    safe_window = max(1, min(int(window or 10), 50))
+    safe_batch = max(1, min(int(maxBatchSize or 10), 10))
+    try:
+        return preview_cross_position_recovery(
+            aggregate_book_id=book_id,
+            window=safe_window,
+            max_batch_size=safe_batch,
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="书籍不存在")
+
+
+@console_route("post", "/library-books/{book_id}/cross-position-recovery/apply")
+async def apply_library_book_cross_position_recovery(request: Request, book_id: str):
+    admin = auth_service.require_admin(request)
+    from app.services.aggregate_processor import AggregateProcessor
+    from app.services.cross_position_locator import apply_cross_position_recovery
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    raw_targets = body.get("targetIndexes")
+    if not isinstance(raw_targets, list):
+        raw_targets = []
+    expected_hashes = body.get("expectedHashes")
+    if not isinstance(expected_hashes, dict):
+        expected_hashes = None
+    try:
+        safe_window = max(1, min(int(body.get("window") or 10), 50))
+    except (TypeError, ValueError):
+        safe_window = 10
+    processor = AggregateProcessor()
+    try:
+        result = apply_cross_position_recovery(
+            processor,
+            book_id,
+            target_indexes=raw_targets,
+            actor_user_id=admin.user_id,
+            actor_role=admin.role,
+            window=safe_window,
+            expected_hashes=expected_hashes,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=str(exc) or "invalid_recovery_batch"
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="书籍不存在")
+    audit_service.record(
+        action="library_book.cross_position_recovery.apply",
+        actor_user_id=admin.user_id,
+        actor_role=admin.role,
+        target_type="library_book",
+        target_id=book_id,
+        outcome="success",
+        summary={
+            "batchId": result.get("batchId", ""),
+            "appliedCount": result.get("appliedCount", 0),
+            "skippedCount": result.get("skippedCount", 0),
+            "targetIndexes": [
+                item.get("targetIndex") for item in result.get("applied", [])
+            ],
+        },
+    )
+    return result
+
+
+@console_route("post", "/library-books/{book_id}/cross-position-recovery/rollback")
+async def rollback_library_book_cross_position_recovery(
+    request: Request, book_id: str
+):
+    admin = auth_service.require_admin(request)
+    from app.services.aggregate_processor import AggregateProcessor
+    from app.services.cross_position_locator import rollback_cross_position_batch
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    batch_id = str(body.get("batchId", "") or "").strip()
+    if not batch_id:
+        raise HTTPException(status_code=400, detail="batchId 缺失")
+    processor = AggregateProcessor()
+    try:
+        result = rollback_cross_position_batch(
+            processor,
+            book_id,
+            batch_id,
+            actor_user_id=admin.user_id,
+            actor_role=admin.role,
+        )
+    except LookupError as exc:
+        detail = "批次不存在" if str(exc) == "batch_not_found" else "书籍不存在"
+        raise HTTPException(status_code=404, detail=detail)
+    audit_service.record(
+        action="library_book.cross_position_recovery.rollback",
+        actor_user_id=admin.user_id,
+        actor_role=admin.role,
+        target_type="library_book",
+        target_id=book_id,
+        outcome="success",
+        summary={
+            "batchId": batch_id,
+            "restoredCount": result.get("restoredCount", 0),
+            "alreadyRolledBack": result.get("alreadyRolledBack", False),
+        },
+    )
+    return result
+
+
 @console_route("get", "/library-books/{book_id}/chapters")
 def list_library_book_chapters_admin(
     request: Request,
@@ -2945,10 +3102,40 @@ async def scan_library_book_manual_candidates(request: Request, book_id: str, ch
     if error is not None:
         return error
 
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    local_only = bool(body.get("localOnly", True))
+
+    if local_only:
+        scan = await processor.scan_manual_candidates(None, chapter_payload, local_only=True)
+        return {"ok": True, "bookId": book_id, "chapterId": chapter_id, "scan": scan}
+
     from app.services.book_catalog import BookCatalog
 
     catalog = BookCatalog()
     scan = await processor.scan_manual_candidates(catalog, chapter_payload)
+    return {"ok": True, "bookId": book_id, "chapterId": chapter_id, "scan": scan}
+
+
+@console_route("post", "/library-books/{book_id}/chapters/{chapter_id}/manual-candidates/refresh")
+async def refresh_library_book_manual_candidates(request: Request, book_id: str, chapter_id: str):
+    auth_service.require_admin(request)
+    processor, chapter_payload, error = await _load_library_chapter_context(book_id, chapter_id)
+    if error is not None:
+        return error
+
+    from app.services.book_catalog import BookCatalog
+
+    catalog = BookCatalog()
+    try:
+        scan = await processor.refresh_manual_candidates(catalog, chapter_payload)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc) or "manual_refresh_failed",
+                "errorCode": str(exc) or "manual_refresh_failed"}
     return {"ok": True, "bookId": book_id, "chapterId": chapter_id, "scan": scan}
 
 
@@ -2967,16 +3154,25 @@ async def apply_library_book_manual_candidate(request: Request, book_id: str, ch
         body = {}
     source_id = str(body.get("sourceId", "") or "").strip()
     source_chapter_id = str(body.get("sourceChapterId", "") or "").strip()
+    expected_content_hash = str(body.get("expectedContentHash", "") or "").strip()
+    local_only = bool(body.get("localOnly", True))
     if not source_id or not source_chapter_id:
         return {"ok": False, "error": "缺少 sourceId / sourceChapterId"}
 
-    from app.services.book_catalog import BookCatalog
-
-    catalog = BookCatalog()
     try:
-        result = await processor.apply_manual_candidate(
-            catalog, chapter_payload, source_id, source_chapter_id,
-        )
+        if local_only:
+            result = await processor.apply_manual_candidate(
+                None, chapter_payload, source_id, source_chapter_id,
+                expected_content_hash=expected_content_hash,
+                local_only=True,
+            )
+        else:
+            from app.services.book_catalog import BookCatalog
+
+            result = await processor.apply_manual_candidate(
+                BookCatalog(), chapter_payload, source_id, source_chapter_id,
+                expected_content_hash=expected_content_hash,
+            )
     except ValueError as exc:
         return {"ok": False, "error": str(exc) or "manual_apply_failed",
                 "errorCode": str(exc) or "manual_apply_failed"}

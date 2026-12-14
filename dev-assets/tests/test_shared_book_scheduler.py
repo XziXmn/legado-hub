@@ -838,3 +838,962 @@ async def test_saved_cookie_probe_continues_after_one_plugin_failure(monkeypatch
 
     assert calls == ["broken", "healthy"]
     assert "Failed to probe saved cookies for plugin broken" in caplog.text
+
+
+# ── phase 2 (0.4.9): independent source collector ────────────────────────────
+
+
+def _collector_fixture(tmp_path, *, budget_30m=None, budget_daily=None):
+    import sqlite3
+
+    from app.services.source_collector import (
+        COLLECTOR_BUDGET_30M,
+        COLLECTOR_BUDGET_DAILY,
+        SourceCollector,
+    )
+    from app.storage.db import initialize_database
+
+    db_path = tmp_path / "collector.db"
+    initialize_database(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO aggregate_book_tasks (aggregate_book_id, name, author, status)
+            VALUES ('book-1', '采集测试书', '作者', 'active')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO aggregate_book_sources
+                (aggregate_book_id, source_id, source_book_id, role, enabled)
+            VALUES ('book-1', 'source_a', 'source_a:book', 'candidate', 1)
+            """
+        )
+        conn.commit()
+    collector = SourceCollector(
+        db_path=db_path,
+        storage_root=tmp_path / "library",
+        budget_30m=budget_30m or COLLECTOR_BUDGET_30M,
+        budget_daily=budget_daily or COLLECTOR_BUDGET_DAILY,
+    )
+    return db_path, collector
+
+
+def _catalog_chapters(count=2):
+    return [
+        {
+            "chapterId": f"c{index}",
+            "chapterUrl": f"https://example.test/chapter/{index}",
+            "title": f"第{index}章",
+        }
+        for index in range(1, count + 1)
+    ]
+
+
+def _entry_rows(db_path):
+    import sqlite3
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        return [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT source_chapter_id, raw_order, collect_status, failure_count,
+                       next_recheck_at, latest_version_id, best_full_version_id
+                FROM source_catalog_entries
+                ORDER BY source_chapter_id ASC
+                """
+            ).fetchall()
+        ]
+
+
+@pytest.mark.asyncio
+async def test_source_collector_advances_without_aggregation(tmp_path):
+    db_path, collector = _collector_fixture(tmp_path)
+    body = "这是独立采集的完整正文内容，不依赖聚合器。" * 20
+
+    first = collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(1),
+    )
+    assert first["ok"] is True
+    assert first["discovered"] == 1
+    assert first["catalogVersion"] == 1
+
+    # A reorder must rewrite raw_order in place, not duplicate entries.
+    reordered = _catalog_chapters(2)[::-1]
+    second = collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=reordered,
+    )
+    assert second["catalogVersion"] == 2
+    rows = {row["source_chapter_id"]: row for row in _entry_rows(db_path)}
+    assert rows["c2"]["raw_order"] == 1
+    assert rows["c1"]["raw_order"] == 2
+    assert len(rows) == 2
+
+    async def fetch(entry):
+        return {"content": body, "isComplete": True}
+
+    collected = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch,
+    )
+    assert collected["collected"] == 2
+    rows = {row["source_chapter_id"]: row for row in _entry_rows(db_path)}
+    assert {row["collect_status"] for row in rows.values()} == {"collected"}
+    assert all(row["next_recheck_at"] is None for row in rows.values())
+
+    # The catalog did not change, yet an incomplete chapter is still rechecked.
+    import sqlite3
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE source_catalog_entries
+            SET collect_status = 'incomplete', next_recheck_at = NULL
+            WHERE source_chapter_id = 'c1'
+            """
+        )
+        conn.commit()
+    third = collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=reordered,
+    )
+    assert third["ok"] is True
+    with sqlite3.connect(db_path) as conn:
+        pending_after_sync = conn.execute(
+            """
+            SELECT collect_status FROM source_catalog_entries
+            WHERE source_chapter_id = 'c1'
+            """
+        ).fetchone()[0]
+    assert pending_after_sync == "incomplete"
+    retry = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch,
+    )
+    assert retry["attempted"] == 1
+    assert retry["collected"] == 1
+
+
+@pytest.mark.asyncio
+async def test_source_collector_budget_blocks_extra_requests(tmp_path):
+    db_path, collector = _collector_fixture(tmp_path, budget_30m=1, budget_daily=10)
+    collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(3),
+    )
+    body = "预算测试正文内容。" * 30
+    calls: list[str] = []
+
+    async def fetch(entry):
+        calls.append(entry["sourceChapterId"])
+        return {"content": body, "isComplete": True}
+
+    first = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch,
+    )
+    assert first["attempted"] == 1
+    assert first["reason"] == "budget_exhausted"
+    assert len(calls) == 1
+
+    second = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch,
+    )
+    assert second["reason"] == "budget_exhausted"
+    assert second["attempted"] == 0
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_source_collector_schedules_backoff_for_failed_chapter(tmp_path):
+    from datetime import datetime, timezone
+
+    db_path, collector = _collector_fixture(tmp_path)
+    collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(1),
+    )
+
+    async def failing(entry):
+        return {"content": "", "isComplete": True}
+
+    result = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=failing,
+    )
+    assert result["collected"] == 0
+    row = _entry_rows(db_path)[0]
+    assert row["collect_status"] == "failed"
+    assert row["failure_count"] == 1
+    assert row["next_recheck_at"]
+    due = collector.due_entries(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        now=datetime.now(timezone.utc),
+    )
+    assert due == []
+    recheck_at = datetime.strptime(row["next_recheck_at"], "%Y-%m-%d %H:%M:%S").replace(
+        tzinfo=timezone.utc
+    )
+    delta_minutes = (recheck_at - datetime.now(timezone.utc)).total_seconds() / 60
+    assert 20 <= delta_minutes <= 40
+
+
+@pytest.mark.asyncio
+async def test_source_collector_cached_response_keeps_live_success_time(tmp_path):
+    import sqlite3
+
+    db_path, collector = _collector_fixture(tmp_path)
+    collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(1),
+    )
+    with sqlite3.connect(db_path) as conn:
+        before = conn.execute(
+            """
+            SELECT last_live_success_at, next_catalog_check_at
+            FROM source_sync_states WHERE source_id = 'source_a'
+            """
+        ).fetchone()
+
+    stale = collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(1),
+        live_observed=False,
+    )
+    assert stale["liveObserved"] is False
+    with sqlite3.connect(db_path) as conn:
+        after = conn.execute(
+            """
+            SELECT last_live_success_at, next_catalog_check_at
+            FROM source_sync_states WHERE source_id = 'source_a'
+            """
+        ).fetchone()
+    assert after == before
+
+    body = "缓存回退的正文内容。" * 30
+
+    async def cached_fetch(entry):
+        return {"content": body, "isComplete": True, "freshness": "cached"}
+
+    result = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=cached_fetch,
+    )
+    assert result["collected"] == 1
+    row = _entry_rows(db_path)[0]
+    assert row["collect_status"] == "review_due"
+    assert row["next_recheck_at"]
+    with sqlite3.connect(db_path) as conn:
+        live_after = conn.execute(
+            "SELECT last_live_success_at FROM source_sync_states WHERE source_id = 'source_a'"
+        ).fetchone()[0]
+    assert live_after == before[0]
+
+
+@pytest.mark.asyncio
+async def test_source_collector_reuses_same_hash_and_keeps_best_full_version(tmp_path):
+    db_path, collector = _collector_fixture(tmp_path)
+    collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(1),
+    )
+    long_body = "完整的长正文内容。" * 60
+
+    async def long_fetch(entry):
+        return {"content": long_body, "isComplete": True}
+
+    await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=long_fetch,
+    )
+    first_row = _entry_rows(db_path)[0]
+    best_before = first_row["best_full_version_id"]
+    assert best_before
+
+    import sqlite3
+
+    with sqlite3.connect(db_path) as conn:
+        versions = conn.execute(
+            "SELECT COUNT(*) FROM source_chapter_versions"
+        ).fetchone()[0]
+        files = [
+            path
+            for path in (tmp_path / "library").rglob("*.txt")
+        ]
+    assert versions == 1
+    assert len(files) == 1
+
+    # Re-observing the same body must not duplicate the stored version.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE source_catalog_entries
+            SET collect_status = 'review_due', next_recheck_at = NULL
+            """
+        )
+        conn.commit()
+    await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=long_fetch,
+    )
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM source_chapter_versions"
+        ).fetchone()[0] == 1
+
+    # A shorter confirmed body keeps the previous best full version.
+    short_body = "较短的正文内容。" * 30
+    assert len(short_body) < len(long_body)
+
+    async def short_fetch(entry):
+        return {"content": short_body, "isComplete": True}
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE source_catalog_entries
+            SET collect_status = 'review_due', next_recheck_at = NULL
+            """
+        )
+        conn.commit()
+    await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=short_fetch,
+    )
+    row = _entry_rows(db_path)[0]
+    assert row["best_full_version_id"] == best_before
+    assert row["latest_version_id"] != best_before
+    assert row["collect_status"] == "review_due"
+
+
+@pytest.mark.asyncio
+async def test_source_collector_resumes_from_persisted_state(tmp_path):
+    db_path, collector = _collector_fixture(tmp_path)
+    collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(2),
+    )
+    body = "断点恢复测试正文。" * 30
+
+    async def fetch_once(entry):
+        if entry["sourceChapterId"] == "c1":
+            return {"content": body, "isComplete": True}
+        return {"content": "", "isComplete": True}
+
+    await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch_once,
+    )
+
+    from app.services.source_collector import SourceCollector
+
+    restarted = SourceCollector(db_path=db_path, storage_root=tmp_path / "library")
+    # The empty body is a real failure, so the collector parks c2 behind its
+    # backoff window instead of retrying it in the same sweep.
+    assert restarted.due_entries(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+    ) == []
+    after_failure = {row["source_chapter_id"]: row for row in _entry_rows(db_path)}
+    assert after_failure["c1"]["collect_status"] == "collected"
+    assert after_failure["c2"]["collect_status"] == "failed"
+    assert int(after_failure["c2"]["failure_count"]) == 1
+    assert after_failure["c2"]["next_recheck_at"]
+
+    # A later sweep is due once the backoff window has elapsed; clearing the
+    # window is the equivalent of that wait without sleeping in the test.
+    import sqlite3
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE source_catalog_entries
+            SET collect_status = 'uncollected', next_recheck_at = NULL,
+                failure_count = 0
+            WHERE source_chapter_id = 'c2'
+            """
+        )
+        conn.commit()
+
+    due = restarted.due_entries(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+    )
+    assert [entry["sourceChapterId"] for entry in due] == ["c2"]
+
+    async def fetch_rest(entry):
+        return {"content": body + entry["sourceChapterId"], "isComplete": True}
+
+    result = await restarted.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch_rest,
+    )
+    assert result["collected"] == 1
+    rows = {row["source_chapter_id"]: row for row in _entry_rows(db_path)}
+    assert rows["c1"]["collect_status"] == "collected"
+    assert rows["c2"]["collect_status"] == "collected"
+
+    import sqlite3
+
+    with sqlite3.connect(db_path) as conn:
+        state = conn.execute(
+            """
+            SELECT catalog_version, history_cursor FROM source_sync_states
+            WHERE source_id = 'source_a'
+            """
+        ).fetchone()
+    assert state[0] == 1
+    assert state[1] == 2
+
+
+@pytest.mark.asyncio
+async def test_source_collector_stops_when_book_or_source_is_disabled(tmp_path):
+    import sqlite3
+
+    db_path, collector = _collector_fixture(tmp_path)
+    collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(1),
+    )
+    calls: list[str] = []
+
+    async def fetch(entry):
+        calls.append(entry["sourceChapterId"])
+        return {"content": "正文" * 100, "isComplete": True}
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE aggregate_book_tasks SET status = 'paused' WHERE aggregate_book_id = 'book-1'"
+        )
+        conn.commit()
+    paused = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch,
+    )
+    assert paused["reason"] == "book_inactive"
+    assert calls == []
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE aggregate_book_tasks SET status = 'active' WHERE aggregate_book_id = 'book-1'"
+        )
+        conn.execute(
+            "UPDATE aggregate_book_sources SET enabled = 0 WHERE source_id = 'source_a'"
+        )
+        conn.commit()
+    disabled = await collector.collect_due(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        fetch_chapter=fetch,
+    )
+    assert disabled["reason"] == "source_disabled"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_scheduler_collect_due_sources_delegates_per_source(tmp_path):
+    import sqlite3
+
+    from app.services.shared_book_scheduler import SharedBookScheduler
+
+    class ProcessorStub:
+        db_path = tmp_path / "collector.db"
+
+    class CollectorStub:
+        def __init__(self):
+            self.calls: list[tuple[str, str]] = []
+
+        async def collect_due(self, *, aggregate_book_id, source_id, source_book_id, fetch_chapter, limit):
+            self.calls.append((source_id, source_book_id))
+            return {"ok": True, "collected": 1, "failed": 0, "attempted": 1}
+
+    db_path, _collector = _collector_fixture(tmp_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO aggregate_book_sources
+                (aggregate_book_id, source_id, source_book_id, role, enabled)
+            VALUES ('book-1', 'source_b', 'source_b:book', 'candidate', 1)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO aggregate_book_sources
+                (aggregate_book_id, source_id, source_book_id, role, enabled)
+            VALUES ('book-1', 'source_off', 'source_off:book', 'candidate', 0)
+            """
+        )
+        conn.commit()
+    stub = CollectorStub()
+    scheduler = SharedBookScheduler(
+        processor=ProcessorStub(),
+        source_map_service=object(),
+        enable_process_logging=False,
+        source_collector=stub,
+    )
+
+    async def fetch(_entry):
+        return {"content": "正文" * 100, "isComplete": True}
+
+    result = await scheduler.collect_due_sources("book-1", fetch_chapter=fetch)
+
+    assert sorted(stub.calls) == [
+        ("source_a", "source_a:book"),
+        ("source_b", "source_b:book"),
+    ]
+    assert result["collected"] == 2
+
+
+# ── phase 4 (0.5.1): offline inventory, completion freeze, candidate limit ───
+
+
+def _insert_inventory_chapter(
+    db_path,
+    book_id,
+    index,
+    *,
+    status="pending",
+    preview_only=0,
+    content_length=0,
+    manual_supplement=0,
+    preview_retry_count=0,
+):
+    import sqlite3
+
+    chapter_id = f"{book_id}:inventory{index}"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO aggregate_chapter_tasks
+                (chapter_id, aggregate_book_id, source_chapter_id, chapter_index,
+                 title, status, preview_only, content_length, manual_supplement,
+                 preview_retry_count, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            """,
+            (
+                chapter_id,
+                book_id,
+                f"official_src:ch{index}",
+                index,
+                f"第{index}章",
+                status,
+                preview_only,
+                content_length,
+                manual_supplement,
+                preview_retry_count,
+            ),
+        )
+        conn.commit()
+    return chapter_id
+
+
+def test_backfill_due_schedules_staggers_entries_and_queues_only_unresolved(tmp_path):
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    db_path, collector = _collector_fixture(tmp_path)
+    collector.sync_catalog(
+        aggregate_book_id="book-1",
+        source_id="source_a",
+        source_book_id="source_a:book",
+        chapters=_catalog_chapters(2),
+    )
+    _insert_inventory_chapter(
+        db_path, "book-1", 1, status="processed", content_length=1200
+    )
+    retry_chapter = _insert_inventory_chapter(
+        db_path,
+        "book-1",
+        2,
+        status="fallback",
+        preview_only=1,
+        content_length=120,
+        preview_retry_count=3,
+    )
+    _insert_inventory_chapter(
+        db_path,
+        "book-1",
+        3,
+        status="processed",
+        content_length=1200,
+        manual_supplement=1,
+    )
+    now = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    first = collector.backfill_due_schedules(
+        "book-1", now=now, max_spread_minutes=60
+    )
+
+    assert first["scheduledEntries"] == 2
+    assert first["queuedReviewTargets"] == 1
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        entries = conn.execute(
+            """
+            SELECT source_chapter_id, next_recheck_at
+            FROM source_catalog_entries
+            ORDER BY source_chapter_id ASC
+            """
+        ).fetchall()
+        binding = conn.execute(
+            """
+            SELECT target_chapter_id, source_id, match_basis, pending_generation,
+                   processed_generation, status
+            FROM target_chapter_bindings
+            """
+        ).fetchall()
+        retry = conn.execute(
+            "SELECT preview_retry_count FROM aggregate_chapter_tasks WHERE chapter_id = ?",
+            (retry_chapter,),
+        ).fetchone()
+    for entry in entries:
+        assert entry["next_recheck_at"]
+        scheduled = datetime.fromisoformat(entry["next_recheck_at"]).replace(
+            tzinfo=timezone.utc
+        )
+        assert now <= scheduled <= now + timedelta(minutes=60)
+    assert [row["target_chapter_id"] for row in binding] == [retry_chapter]
+    assert binding[0]["source_id"] == "__local__"
+    assert binding[0]["match_basis"] == "history_inventory"
+    assert binding[0]["pending_generation"] == 1
+    assert binding[0]["processed_generation"] == 0
+    assert binding[0]["status"] == "pending"
+    assert retry["preview_retry_count"] == 3
+
+    second = collector.backfill_due_schedules(
+        "book-1", now=now + timedelta(minutes=5), max_spread_minutes=60
+    )
+
+    assert second["scheduledEntries"] == 0
+    assert second["queuedReviewTargets"] == 0
+
+
+def test_freeze_completed_book_window_never_extends_or_expands_scope(tmp_path):
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    db_path, collector = _collector_fixture(tmp_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE aggregate_book_tasks
+            SET book_status = 'completed', settings_json = '{}'
+            WHERE aggregate_book_id = 'book-1'
+            """
+        )
+        conn.commit()
+    _insert_inventory_chapter(db_path, "book-1", 1, status="pending")
+    _insert_inventory_chapter(
+        db_path, "book-1", 2, status="processed", content_length=1200
+    )
+    now = datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    first = collector.freeze_completed_book_window("book-1", now=now)
+
+    assert first["frozen"] is True
+    assert first["frozenChapterCount"] == 1
+    assert first["deadlineAt"] == "2026-02-08 00:00:00"
+    assert first["expired"] is False
+
+    _insert_inventory_chapter(db_path, "book-1", 3, status="pending")
+    second = collector.freeze_completed_book_window(
+        "book-1", now=now + timedelta(days=1)
+    )
+
+    assert second["frozen"] is True
+    assert second["deadlineAt"] == "2026-02-08 00:00:00"
+    assert second["frozenChapterCount"] == 1
+    assert second["unresolvedChapterCount"] == 2
+    assert second["expired"] is False
+
+    calls: list[str] = []
+
+    async def fetch(entry):
+        calls.append(entry["sourceChapterId"])
+        return {"content": "正文" * 100, "isComplete": True}
+
+    import asyncio
+
+    expired = asyncio.run(
+        collector.collect_due(
+            aggregate_book_id="book-1",
+            source_id="source_a",
+            source_book_id="source_a:book",
+            fetch_chapter=fetch,
+            now=now + timedelta(days=8),
+        )
+    )
+
+    assert expired["reason"] == "completion_window_expired"
+    assert calls == []
+
+
+def test_collector_targets_ignore_source_candidate_limit(tmp_path):
+    import sqlite3
+
+    from app.services.shared_book_scheduler import SharedBookScheduler
+
+    db_path, collector = _collector_fixture(tmp_path)
+    with sqlite3.connect(db_path) as conn:
+        for index in range(2, 5):
+            conn.execute(
+                """
+                INSERT INTO aggregate_book_sources
+                    (aggregate_book_id, source_id, source_book_id, role, enabled)
+                VALUES ('book-1', ?, ?, 'candidate', 1)
+                """,
+                (f"source_{index}", f"source_{index}:book"),
+            )
+        conn.execute(
+            """
+            UPDATE aggregate_book_tasks
+            SET settings_json = '{"sourceCandidateLimit": 1}'
+            WHERE aggregate_book_id = 'book-1'
+            """
+        )
+        conn.commit()
+
+    class ProcessorStub:
+        pass
+
+    processor = ProcessorStub()
+    processor.db_path = db_path
+    scheduler = SharedBookScheduler(
+        processor=processor,
+        source_map_service=object(),
+        enable_process_logging=False,
+        source_collector=collector,
+    )
+
+    targets = scheduler._collector_targets("book-1")
+
+    assert [item[0] for item in targets] == [
+        "source_2",
+        "source_3",
+        "source_4",
+        "source_a",
+    ]
+
+
+class _ConcurrencyProbeProcessor(FakeProcessor):
+    """Records peak parallelism and per-book overlap for one scheduler pass."""
+
+    def __init__(self, durations: dict[str, float]):
+        super().__init__()
+        self.durations = dict(durations)
+        self.active = 0
+        self.peak = 0
+        self.started: list[str] = []
+        self.finished: list[str] = []
+        self._per_book_active: dict[str, int] = {}
+        self.overlapped_same_book = False
+
+    async def run_book_task(
+        self, aggregate_book_id: str, chapter_limit: int | None = None
+    ) -> dict[str, object]:
+        self.run_calls.append(aggregate_book_id)
+        self.run_call_limits.append(chapter_limit)
+        self.started.append(aggregate_book_id)
+        self._per_book_active[aggregate_book_id] = (
+            self._per_book_active.get(aggregate_book_id, 0) + 1
+        )
+        if self._per_book_active[aggregate_book_id] > 1:
+            self.overlapped_same_book = True
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        try:
+            await asyncio.sleep(self.durations.get(aggregate_book_id, 0.0))
+        finally:
+            self.active -= 1
+            self._per_book_active[aggregate_book_id] -= 1
+        self.finished.append(aggregate_book_id)
+        return {"bookId": aggregate_book_id, "success": True}
+
+
+class _BusyLockService(FakeLockService):
+    """Returns no lease for the configured books, mimicking cross-process use."""
+
+    def __init__(self, busy_books: set[str]):
+        super().__init__()
+        self.busy_books = set(busy_books)
+
+    def acquire(self, *, aggregate_book_id: str):
+        self.acquire_calls.append(aggregate_book_id)
+        if aggregate_book_id in self.busy_books:
+            return None
+        self.active.add(aggregate_book_id)
+        return _FakeLease(self, aggregate_book_id)
+
+
+class _TimeoutProcessor(_ConcurrencyProbeProcessor):
+    async def run_book_task(
+        self, aggregate_book_id: str, chapter_limit: int | None = None
+    ) -> dict[str, object]:
+        self.run_calls.append(aggregate_book_id)
+        raise TimeoutError("job deadline")
+
+
+def test_max_book_concurrency_two_runs_distinct_books_in_parallel_without_starvation():
+    async def scenario():
+        durations = {"book-long": 0.20, "book-short": 0.02, "book-other": 0.02}
+        processor = _ConcurrencyProbeProcessor(durations)
+        processor.due_books = [
+            {"bookId": "book-long", "bookName": "长书", "author": "作者"},
+            {"bookId": "book-short", "bookName": "短书", "author": "作者"},
+            {"bookId": "book-other", "bookName": "另一本", "author": "作者"},
+        ]
+        source_map = FakeSourceMapService()
+        for book_id in durations:
+            source_map.library_books.mark_completed(book_id)
+        scheduler = SharedBookScheduler(
+            processor=processor,
+            lock_service=FakeLockService(),
+            source_map_service=source_map,
+            enable_process_logging=False,
+            max_book_concurrency=2,
+        )
+
+        result = await scheduler.run_periodic_once(wait_for_recovery=False)
+
+        assert result["processedBooks"] == 3
+        assert result["effectiveBookConcurrency"] == 2
+        assert result["fallbackReason"] == ""
+        assert processor.peak == 2
+        assert result["metrics"]["peakActiveBooks"] == 2
+        assert processor.overlapped_same_book is False
+        # The short book must finish while the long one is still running.
+        assert processor.finished.index("book-short") < processor.finished.index(
+            "book-long"
+        )
+
+        serial_processor = _ConcurrencyProbeProcessor(durations)
+        serial_processor.due_books = [
+            {"bookId": "book-long", "bookName": "长书", "author": "作者"},
+            {"bookId": "book-short", "bookName": "短书", "author": "作者"},
+            {"bookId": "book-other", "bookName": "另一本", "author": "作者"},
+        ]
+        serial_scheduler = SharedBookScheduler(
+            processor=serial_processor,
+            lock_service=FakeLockService(),
+            source_map_service=source_map,
+            enable_process_logging=False,
+            max_book_concurrency=1,
+        )
+        serial_result = await serial_scheduler.run_periodic_once(wait_for_recovery=False)
+
+        assert serial_processor.peak == 1
+        assert serial_result["metrics"]["peakActiveBooks"] == 1
+        assert serial_result["effectiveBookConcurrency"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_max_book_concurrency_falls_back_to_one_on_lock_pressure():
+    async def scenario():
+        processor = _ConcurrencyProbeProcessor({"book-a": 0.0, "book-b": 0.0})
+        processor.due_books = [
+            {"bookId": "book-a", "bookName": "A", "author": "x"},
+            {"bookId": "book-b", "bookName": "B", "author": "x"},
+        ]
+        source_map = FakeSourceMapService()
+        source_map.library_books.mark_completed("book-a")
+        source_map.library_books.mark_completed("book-b")
+        scheduler = SharedBookScheduler(
+            processor=processor,
+            lock_service=_BusyLockService({"book-a", "book-b"}),
+            source_map_service=source_map,
+            enable_process_logging=False,
+            max_book_concurrency=2,
+        )
+
+        first = await scheduler.run_periodic_once(wait_for_recovery=False)
+
+        assert first["lockBusyBooks"] == 2
+        assert first["effectiveBookConcurrency"] == 1
+        assert first["fallbackReason"] == "lock_contention"
+        metrics = scheduler.scheduler_metrics()
+        assert metrics["configuredBookConcurrency"] == 2
+        assert metrics["effectiveBookConcurrency"] == 1
+        assert metrics["fallbackCount"] >= 1
+
+        scheduler.reset_book_concurrency()
+        assert scheduler.scheduler_metrics()["effectiveBookConcurrency"] == 2
+        assert scheduler.scheduler_metrics()["fallbackReason"] == ""
+
+        timeout_processor = _TimeoutProcessor({"book-c": 0.0, "book-d": 0.0})
+        timeout_processor.due_books = [
+            {"bookId": "book-c", "bookName": "C", "author": "x"},
+            {"bookId": "book-d", "bookName": "D", "author": "x"},
+        ]
+        timeout_source_map = FakeSourceMapService()
+        timeout_source_map.library_books.mark_completed("book-c")
+        timeout_source_map.library_books.mark_completed("book-d")
+        timeout_scheduler = SharedBookScheduler(
+            processor=timeout_processor,
+            lock_service=FakeLockService(),
+            source_map_service=timeout_source_map,
+            enable_process_logging=False,
+            max_book_concurrency=2,
+        )
+        second = await timeout_scheduler.run_periodic_once(wait_for_recovery=False)
+
+        assert second["lockTimeoutBooks"] == 2
+        assert second["effectiveBookConcurrency"] == 1
+        assert second["fallbackReason"] == "lock_timeout"
+        assert second["failedBooks"] == 2
+
+    asyncio.run(scenario())

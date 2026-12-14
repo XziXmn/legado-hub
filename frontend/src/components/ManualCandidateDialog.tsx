@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Loader2, AlertTriangle, CheckCircle2, FileText } from "lucide-react"
+import { Loader2, AlertTriangle, CheckCircle2, FileText, RefreshCw } from "lucide-react"
 import { api, apiErrorMessage } from "@/lib/api"
 import { alignmentReasonLabel } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -45,6 +45,10 @@ interface ManualCandidateItem {
   head: string
   tail: string
   error: string
+  contentHash?: string
+  sourceVersionId?: string
+  sourceOrigin?: string
+  observedAt?: string
 }
 
 interface ManualSourceError {
@@ -60,6 +64,20 @@ interface ManualScanResult {
   officialWordCount: number
   items: ManualCandidateItem[]
   sourceErrors: ManualSourceError[]
+  localOnly?: boolean
+  refreshed?: boolean
+  refreshedCount?: number
+}
+
+function manualApplyErrorText(error: unknown) {
+  const message = apiErrorMessage(error, "采纳失败，请稍后重试。")
+  if (message.includes("manual_candidate_version_changed")) {
+    return "候选内容已变化，请刷新来源后再采纳。"
+  }
+  if (message.includes("manual_local_version_missing")) {
+    return "本地尚无该候选正文，请先点击「刷新来源」。"
+  }
+  return message
 }
 
 function classificationLabel(cls: string) {
@@ -144,6 +162,7 @@ export function ManualCandidateDialog({
       api.applyManualChapterCandidate(bookId, chapter!.chapterId, {
         sourceId: item.sourceId,
         sourceChapterId: item.sourceChapterId,
+        ...(item.contentHash ? { expectedContentHash: item.contentHash } : {}),
       }),
     onSuccess: (resp) => {
       if (resp && resp.ok === false) {
@@ -153,9 +172,30 @@ export function ManualCandidateDialog({
       onApplied()
       onOpenChange(false)
     },
+    onError: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["library", "book", bookId, "manual-candidates", chapter?.chapterId],
+      })
+    },
     onSettled: () => {
       setApplyingId("")
       setConfirmingId("")
+    },
+  })
+
+  const refreshMutation = useMutation({
+    mutationFn: () => api.refreshManualChapterCandidates(bookId, chapter!.chapterId),
+    onSuccess: (resp) => {
+      if (resp && resp.ok === false) {
+        throw new Error(resp.error || "刷新失败")
+      }
+      const next = resp?.scan as ManualScanResult | undefined
+      if (next) {
+        queryClient.setQueryData(
+          ["library", "book", bookId, "manual-candidates", chapter?.chapterId],
+          next,
+        )
+      }
     },
   })
 
@@ -195,13 +235,38 @@ export function ManualCandidateDialog({
           </Alert>
         ) : (
           <ScrollArea className="max-h-[60vh] pr-3">
-            <div className="text-xs text-slate-500 mb-3">
-              官方预览 {scan?.officialPreviewLength ?? 0} 字 · 官方全文字数 {scan?.officialWordCount ?? 0}
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="text-xs text-slate-500">
+                官方预览 {scan?.officialPreviewLength ?? 0} 字 · 官方全文字数 {scan?.officialWordCount ?? 0}
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs shrink-0"
+                disabled={refreshMutation.isPending || busy}
+                onClick={() => refreshMutation.mutate()}
+                data-testid="manual-candidate-refresh"
+              >
+                {refreshMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5 mr-1" />
+                )}
+                {refreshMutation.isPending ? "刷新中…" : "刷新来源"}
+              </Button>
             </div>
+            {refreshMutation.isError && (
+              <Alert variant="destructive" className="mb-3">
+                <AlertTriangle className="h-4 w-4" />
+                <AlertDescription>
+                  {apiErrorMessage(refreshMutation.error, "刷新失败，请稍后重试。")}
+                </AlertDescription>
+              </Alert>
+            )}
             {applyMutation.isError && (
               <Alert variant="destructive" className="mb-3">
                 <AlertTriangle className="h-4 w-4" />
-                <AlertDescription>{apiErrorMessage(applyMutation.error, "采纳失败，请稍后重试。")}</AlertDescription>
+                <AlertDescription>{manualApplyErrorText(applyMutation.error)}</AlertDescription>
               </Alert>
             )}
             {scan?.sourceErrors?.length ? (

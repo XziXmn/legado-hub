@@ -2,14 +2,50 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+from dataclasses import dataclass
 from typing import Any
+from weakref import WeakKeyDictionary
 from app.config import DB_PATH, HOST, PORT
 from app.core.app_config import AppConfig
 from app.core.proxy import ProxyConfig
 from app.source_plugins.id_codec import decode_chapter_id
 from app.services.cache import Cache
 from app.source_plugins.scheduler import PluginScheduler, get_plugin_scheduler
+
+
+@dataclass
+class _InflightTocEntry:
+    """One shared TOC fetch plus the number of coroutines waiting on it."""
+
+    task: asyncio.Task[dict]
+    waiters: int = 0
+
+
+# Per-event-loop bucket so tests/runners each get their own registry and no
+# asyncio primitive is ever created outside a running loop.
+_INFLIGHT_TOC: "WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _InflightTocEntry]]" = (
+    WeakKeyDictionary()
+)
+
+
+def _toc_inflight_bucket() -> dict[str, _InflightTocEntry]:
+    loop = asyncio.get_running_loop()
+    bucket = _INFLIGHT_TOC.get(loop)
+    if bucket is None:
+        bucket = {}
+        _INFLIGHT_TOC[loop] = bucket
+    return bucket
+
+
+def _release_inflight_toc(
+    bucket: dict[str, _InflightTocEntry],
+    key: str,
+    entry: _InflightTocEntry,
+) -> None:
+    if bucket.get(key) is entry:
+        bucket.pop(key, None)
 
 
 class _NoOpHealthRepo:
@@ -58,9 +94,59 @@ class BookCatalog:
         catalog = Catalog(repo=self.repo, cache=self.cache)
         return await catalog.book_detail(book_id)
 
-    async def toc(self, book_id: str) -> dict:
+    async def toc(self, book_id: str, *, detail: dict[str, Any] | None = None) -> dict:
+        """Fetch one table of contents, sharing concurrent work per book.
+
+        ``detail`` may carry an already fetched book response; its
+        ``rawTocUrl``/``tocUrl`` skip a duplicate ``book_detail`` round trip.
+        Concurrent callers for the same ``book_id`` (including callers using
+        different ``BookCatalog`` instances) share one upstream fetch.
+        """
+        toc_book_id = self._toc_book_id_from_detail(book_id, detail)
+        bucket = _toc_inflight_bucket()
+        entry = bucket.get(book_id)
+        if entry is None or entry.task.done():
+            entry = _InflightTocEntry(
+                task=asyncio.create_task(self._run_toc(book_id, toc_book_id))
+            )
+            bucket[book_id] = entry
+            entry.task.add_done_callback(
+                lambda _task, key=book_id, bucket=bucket, entry=entry: _release_inflight_toc(
+                    bucket, key, entry
+                )
+            )
+        entry.waiters += 1
+        try:
+            result = await asyncio.shield(entry.task)
+        finally:
+            # A cancelled waiter must not cancel the fetch still serving peers.
+            entry.waiters = max(0, entry.waiters - 1)
+        return dict(result) if isinstance(result, dict) else result
+
+    @staticmethod
+    def _toc_book_id_from_detail(book_id: str, detail: dict[str, Any] | None) -> str:
+        if not isinstance(detail, dict):
+            return ""
+        data = detail.get("data")
+        if not isinstance(data, dict):
+            return ""
+        raw_toc_url = str(data.get("rawTocUrl") or data.get("tocUrl") or "").strip()
+        if not raw_toc_url:
+            return ""
+        try:
+            from app.source_plugins.id_codec import decode_book_id, encode_book_id
+
+            source_id, _ = decode_book_id(book_id)
+            return encode_book_id(source_id, raw_toc_url)
+        except Exception:
+            return ""
+
+    async def _run_toc(self, book_id: str, toc_book_id: str) -> dict:
         from app.services.catalog import Catalog
+
         catalog = Catalog(repo=self.repo, cache=self.cache)
+        if toc_book_id:
+            return await catalog.toc(toc_book_id)
         detail = await catalog.book_detail(book_id)
         detail_data = detail.get("data") if isinstance(detail, dict) else {}
         if isinstance(detail_data, dict) and (detail_data.get("rawTocUrl") or detail_data.get("tocUrl")):
@@ -69,8 +155,7 @@ class BookCatalog:
 
                 source_id, _ = decode_book_id(book_id)
                 raw_toc_url = str(detail_data.get("rawTocUrl") or detail_data.get("tocUrl"))
-                toc_book_id = encode_book_id(source_id, raw_toc_url)
-                return await catalog.toc(toc_book_id)
+                return await catalog.toc(encode_book_id(source_id, raw_toc_url))
             except Exception:
                 pass
         return await catalog.toc(book_id)

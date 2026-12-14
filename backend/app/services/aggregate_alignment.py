@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
 import unicodedata
 from bisect import bisect_left
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from difflib import SequenceMatcher
 from itertools import combinations
 from typing import Any
@@ -35,6 +37,49 @@ SENTENCE_ORDER_MIN_MATCHES = 10
 SENTENCE_ORDER_MIN_COVERAGE = 0.65
 SENTENCE_ORDER_CONSISTENT_RATIO = 0.92
 SENTENCE_ORDER_MISMATCH_RATIO = 0.80
+
+# ── bounded caches (plan §7.4) ────────────────────────────────────────────────
+
+ALIGNMENT_POLICY_VERSION = "alignment-v1"
+ALIGNMENT_CACHE_LIMIT = 512
+
+_CACHE_LOCK = threading.Lock()
+_FINGERPRINT_CACHE: "OrderedDict[tuple[str, str], tuple[str, ...]]" = OrderedDict()
+_DIRECTIONAL_SIM_CACHE: "OrderedDict[tuple[str, str, str, int], float]" = OrderedDict()
+
+
+def _cache_get(cache: "OrderedDict", key: tuple) -> Any:
+    with _CACHE_LOCK:
+        if key not in cache:
+            return None
+        cache.move_to_end(key)
+        return cache[key]
+
+
+def _cache_put(cache: "OrderedDict", key: tuple, value: Any) -> None:
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > ALIGNMENT_CACHE_LIMIT:
+            cache.popitem(last=False)
+
+
+def clear_alignment_caches() -> None:
+    """Drop every cached fingerprint and directional similarity."""
+    with _CACHE_LOCK:
+        _FINGERPRINT_CACHE.clear()
+        _DIRECTIONAL_SIM_CACHE.clear()
+
+
+def alignment_cache_stats() -> dict[str, Any]:
+    """Expose cache sizes for tests and diagnostics."""
+    with _CACHE_LOCK:
+        return {
+            "policyVersion": ALIGNMENT_POLICY_VERSION,
+            "limit": ALIGNMENT_CACHE_LIMIT,
+            "fingerprintEntries": len(_FINGERPRINT_CACHE),
+            "similarityEntries": len(_DIRECTIONAL_SIM_CACHE),
+        }
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -201,11 +246,26 @@ def _sliding_preview_similarity(preview: str, candidate_content: str) -> float:
 
 
 def cross_source_content_similarity(left: str, right: str) -> float:
-    """Compare candidate bodies while preserving sentence order."""
-    return _sequence_similarity(
-        str(left or "")[:CROSS_SOURCE_COMPARE_MAX],
-        str(right or "")[:CROSS_SOURCE_COMPARE_MAX],
+    """Compare candidate bodies while preserving sentence order.
+
+    The directional cache is keyed by both sliced digests, the policy version
+    and the slice bound, so ``(A, B)`` and ``(B, A)`` are cached separately:
+    ``SequenceMatcher.ratio`` is not guaranteed to be symmetric.
+    """
+    left_slice = str(left or "")[:CROSS_SOURCE_COMPARE_MAX]
+    right_slice = str(right or "")[:CROSS_SOURCE_COMPARE_MAX]
+    cache_key = (
+        hashlib.sha256(left_slice.encode("utf-8")).hexdigest(),
+        hashlib.sha256(right_slice.encode("utf-8")).hexdigest(),
+        ALIGNMENT_POLICY_VERSION,
+        CROSS_SOURCE_COMPARE_MAX,
     )
+    cached = _cache_get(_DIRECTIONAL_SIM_CACHE, cache_key)
+    if cached is not None:
+        return float(cached)
+    score = _sequence_similarity(left_slice, right_slice)
+    _cache_put(_DIRECTIONAL_SIM_CACHE, cache_key, float(score))
+    return score
 
 
 def _sentence_fingerprint(value: str) -> str:
@@ -215,7 +275,12 @@ def _sentence_fingerprint(value: str) -> str:
 
 def _sentence_fingerprints(content: str) -> list[str]:
     """Split content for comparison without changing the stored body."""
-    compact = re.sub(r"\s+", "", str(content or "").replace("\r", "\n"))
+    raw = str(content or "")
+    cache_key = (hashlib.sha256(raw.encode("utf-8")).hexdigest(), ALIGNMENT_POLICY_VERSION)
+    cached = _cache_get(_FINGERPRINT_CACHE, cache_key)
+    if cached is not None:
+        return list(cached)
+    compact = re.sub(r"\s+", "", raw.replace("\r", "\n"))
     fragments = re.findall(r".*?(?:[。！？!?；;]+[”’\"'」』】）)]*|$)", compact)
     sentences: list[str] = []
     pending = ""
@@ -233,16 +298,27 @@ def _sentence_fingerprints(content: str) -> list[str]:
             sentences[-1] += fingerprint
         elif len(fingerprint) >= SENTENCE_MIN_LENGTH:
             sentences.append(fingerprint)
+    _cache_put(_FINGERPRINT_CACHE, cache_key, tuple(sentences))
     return sentences
 
 
-def _sentence_similarity(left: str, right: str) -> float:
+def _sentence_similarity(left: str, right: str, *, min_threshold: float = 0.0) -> float:
+    """Compare two sentence fingerprints, pruning with ``quick_ratio``.
+
+    ``quick_ratio`` is only an upper bound: when it already falls below
+    ``min_threshold`` the exact ``ratio`` cannot qualify either, so returning
+    0.0 is equivalent to the unpruned result for that caller. It is never
+    reported as a score.
+    """
     if not left or not right:
         return 0.0
     shorter, longer = sorted((len(left), len(right)))
     if shorter * 3 < longer * 2:
         return 0.0
-    return SequenceMatcher(None, left, right, autojunk=False).ratio()
+    matcher = SequenceMatcher(None, left, right, autojunk=False)
+    if min_threshold > 0.0 and matcher.quick_ratio() < min_threshold:
+        return 0.0
+    return matcher.ratio()
 
 
 def _lis_length(values: list[int]) -> int:
@@ -289,7 +365,9 @@ def _map_sentence_positions(reference: list[str], peer: list[str]) -> dict[str, 
             search_indexes = [index for index in range(lower, upper) if index not in used_peer_indexes]
             best_score = 0.0
             for peer_index in search_indexes:
-                score = _sentence_similarity(fingerprint, peer[peer_index])
+                score = _sentence_similarity(
+                    fingerprint, peer[peer_index], min_threshold=SENTENCE_MATCH_THRESHOLD
+                )
                 if score > best_score:
                     best_score = score
                     match_index = peer_index
@@ -298,7 +376,13 @@ def _map_sentence_positions(reference: list[str], peer: list[str]) -> dict[str, 
                 for peer_index, peer_fingerprint in enumerate(peer):
                     if peer_index in used_peer_indexes:
                         continue
-                    score = _sentence_similarity(fingerprint, peer_fingerprint)
+                    if lower <= peer_index < upper:
+                        # Already compared inside the local window; a pruned
+                        # candidate there cannot reach the threshold anyway.
+                        continue
+                    score = _sentence_similarity(
+                        fingerprint, peer_fingerprint, min_threshold=SENTENCE_MATCH_THRESHOLD
+                    )
                     if score > best_score:
                         best_score = score
                         match_index = peer_index
@@ -357,8 +441,16 @@ def _compare_sentence_order(left: list[str], right: list[str]) -> dict[str, Any]
 
 def analyze_sentence_order_consensus(
     candidates: list[dict[str, Any]],
+    *,
+    pair_cache: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Reject only an outlier that conflicts with two order-consistent references."""
+    """Reject only an outlier that conflicts with two order-consistent references.
+
+    ``pair_cache`` is a per-chapter cache keyed by ``(left_source_id,
+    right_source_id)``. Candidate bodies are immutable within one decision, so
+    an eight-candidate expansion reuses the same pairwise evidence instead of
+    recomputing all 28 pairs on every append.
+    """
     sources = [
         (str(candidate.get("source_id", "") or ""), _sentence_fingerprints(candidate.get("content", "")))
         for candidate in candidates
@@ -366,7 +458,14 @@ def analyze_sentence_order_consensus(
     ]
     comparisons: dict[frozenset[str], dict[str, Any]] = {}
     for (left_id, left), (right_id, right) in combinations(sources, 2):
-        comparisons[frozenset((left_id, right_id))] = _compare_sentence_order(left, right)
+        cache_key = (left_id, right_id)
+        if pair_cache is not None and cache_key in pair_cache:
+            comparisons[frozenset((left_id, right_id))] = pair_cache[cache_key]
+            continue
+        comparison = _compare_sentence_order(left, right)
+        if pair_cache is not None:
+            pair_cache[cache_key] = comparison
+        comparisons[frozenset((left_id, right_id))] = comparison
 
     consistent_degrees = {source_id: 0 for source_id, _ in sources}
     for pair, comparison in comparisons.items():
@@ -428,6 +527,61 @@ def analyze_sentence_order_consensus(
 # ── classification ───────────────────────────────────────────────────────────
 
 
+# ── classification ───────────────────────────────────────────────────────────
+
+
+def build_word_count_diagnostics(
+    raw_content: str | None,
+    *,
+    clean_content: str | None = None,
+    official_word_count: int = 0,
+    official_preview: str = "",
+    extra: dict[str, Any] | None = None,
+    is_paid: bool = False,
+    is_vip: bool = False,
+    reject_gate: str = "",
+) -> dict[str, Any]:
+    """Record every length yardstick without changing the existing gate.
+
+    §7.3 keeps the current thresholds and only adds measurement: the raw
+    capture length, the layout-stripped length, the cleaned length, the
+    official word count and preview length, plus the pagination evidence that
+    must block a body no matter how long it looks.
+    """
+    raw = str(raw_content or "")
+    clean = raw if clean_content is None else str(clean_content or "")
+    extra = extra if isinstance(extra, dict) else {}
+    try:
+        expected = int(official_word_count or 0)
+    except (TypeError, ValueError):
+        expected = 0
+    raw_length = len(raw)
+    stripped_layout_length = len(re.sub(r"\s+", "", raw))
+    clean_length = len(re.sub(r"\s+", "", clean))
+    pagination_closed: bool | None = None
+    if "paginationClosed" in extra:
+        pagination_closed = bool(extra.get("paginationClosed"))
+    elif extra.get("paginationIncomplete") or extra.get("missingPages"):
+        pagination_closed = False
+    return {
+        "rawLength": raw_length,
+        "strippedLayoutLength": stripped_layout_length,
+        "cleanLength": clean_length,
+        "officialWordCount": expected,
+        "officialPreviewLength": len(str(official_preview or "").strip()),
+        "ratioToOfficial": round(clean_length / expected, 4) if expected else 0.0,
+        "paginationClosed": pagination_closed,
+        "explicitTruncated": bool(
+            extra.get("explicitTruncated") or extra.get("truncated")
+        ),
+        "repeatPageLoop": bool(
+            extra.get("repeatPageLoop") or extra.get("paginationLoop")
+        ),
+        "isPaidOrVip": bool(is_paid or is_vip),
+        "rejectGate": str(reject_gate or ""),
+    }
+
+
 def classify_source_content(
     content: str | None,
     source_id: str = "",
@@ -453,6 +607,13 @@ def classify_source_content(
             "isOfficial": is_official,
             "sourceId": source_id,
             "reason": "no_content",
+            "sourceWordCount": int(source_word_count or 0),
+            "wordCountDiagnostics": build_word_count_diagnostics(
+                content,
+                is_paid=is_paid,
+                is_vip=is_vip,
+                reject_gate="no_content",
+            ),
         }
 
     stripped = content.strip()
@@ -478,6 +639,17 @@ def classify_source_content(
     # TOC metadata can permanently block publication from chapter one.
     known_official_free = source_id == "qidian_com_app" and is_official and not is_vip
 
+    def _diagnostics(gate: str) -> dict[str, Any]:
+        return build_word_count_diagnostics(
+            stripped,
+            official_word_count=source_word_count,
+            official_preview=preview_text,
+            extra=extra,
+            is_paid=is_paid,
+            is_vip=is_vip,
+            reject_gate=gate,
+        )
+
     # 1. 显式预览信号 → preview
     if explicit_preview and not known_official_free:
         return {
@@ -488,6 +660,7 @@ def classify_source_content(
             "sourceId": source_id,
             "reason": "explicit_preview_signal",
             "sourceWordCount": source_word_count,
+            "wordCountDiagnostics": _diagnostics("explicit_preview_signal"),
         }
 
     # 2. VIP 章且未付费 → preview（官方 VIP 预览）
@@ -500,6 +673,48 @@ def classify_source_content(
             "sourceId": source_id,
             "reason": "vip_chapter_not_paid",
             "sourceWordCount": source_word_count,
+            "wordCountDiagnostics": _diagnostics("vip_chapter_not_paid"),
+        }
+
+    # 2b. Pagination and truncation evidence blocks a body no matter how long
+    # it looks: a repeated page loop, an explicit truncation marker, or an
+    # incomplete paginated capture all mean the tail is missing.
+    if extra.get("repeatPageLoop") or extra.get("paginationLoop"):
+        return {
+            "classification": "preview",
+            "contentLength": length,
+            "previewText": preview_text,
+            "isOfficial": is_official,
+            "sourceId": source_id,
+            "reason": "repeat_page_loop",
+            "sourceWordCount": source_word_count,
+            "wordCountDiagnostics": _diagnostics("repeat_page_loop"),
+        }
+    if extra.get("explicitTruncated") or extra.get("truncated"):
+        return {
+            "classification": "preview",
+            "contentLength": length,
+            "previewText": preview_text,
+            "isOfficial": is_official,
+            "sourceId": source_id,
+            "reason": "explicit_truncation",
+            "sourceWordCount": source_word_count,
+            "wordCountDiagnostics": _diagnostics("explicit_truncation"),
+        }
+    if (
+        extra.get("paginationClosed") is False
+        or extra.get("paginationIncomplete")
+        or bool(extra.get("missingPages"))
+    ):
+        return {
+            "classification": "preview",
+            "contentLength": length,
+            "previewText": preview_text,
+            "isOfficial": is_official,
+            "sourceId": source_id,
+            "reason": "incomplete_pagination",
+            "sourceWordCount": source_word_count,
+            "wordCountDiagnostics": _diagnostics("incomplete_pagination"),
         }
 
     # 3. 内容明显短于官方字数 → preview
@@ -512,6 +727,9 @@ def classify_source_content(
             "sourceId": source_id,
             "reason": "visible_content_shorter_than_source_word_count",
             "sourceWordCount": source_word_count,
+            "wordCountDiagnostics": _diagnostics(
+                "visible_content_shorter_than_source_word_count"
+            ),
         }
 
     # 4. 极短内容且无任何元数据 → preview（安全网，<40 字几乎不可能是完整章节）
@@ -524,6 +742,7 @@ def classify_source_content(
             "sourceId": source_id,
             "reason": "content_too_short_no_metadata",
             "sourceWordCount": source_word_count,
+            "wordCountDiagnostics": _diagnostics("content_too_short_no_metadata"),
         }
 
     # 5. 有内容 → full（免费章、已付费 VIP、第三方补全的完整正文）
@@ -535,6 +754,7 @@ def classify_source_content(
         "sourceId": source_id,
         "reason": "content_present",
         "sourceWordCount": source_word_count,
+        "wordCountDiagnostics": _diagnostics(""),
     }
 
 

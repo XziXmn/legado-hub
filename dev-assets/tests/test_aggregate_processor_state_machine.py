@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -3106,3 +3106,2849 @@ class TestSharedBookProcessLoggerTailStream:
     async def _collect(self, gen, out):
         async for record in gen:
             out.append(record)
+
+
+# ── phase 1 (0.4.8): identity guards, rebuild isolation, read-only audit ─────
+
+
+def _insert_chapter_row(
+    db_path,
+    book_id,
+    *,
+    chapter_id,
+    chapter_index,
+    source_chapter_id,
+    title=None,
+    status="pending",
+    manual_supplement=0,
+):
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO aggregate_chapter_tasks
+               (chapter_id, aggregate_book_id, source_chapter_id, chapter_index, title, status,
+                manual_supplement, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))""",
+            (
+                chapter_id,
+                book_id,
+                source_chapter_id,
+                chapter_index,
+                title or f"第{chapter_index}章",
+                status,
+                int(manual_supplement),
+            ),
+        )
+        conn.commit()
+    return chapter_id
+
+
+def _db_and_library_digest(db_path: Path) -> dict[str, str]:
+    import hashlib
+
+    digests: dict[str, str] = {}
+    candidates = [db_path, db_path.with_name(db_path.name + "-wal")]
+    library_root = db_path.parent / "library"
+    if library_root.exists():
+        candidates.extend(sorted(path for path in library_root.rglob("*") if path.is_file()))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        digests[str(path.relative_to(db_path.parent))] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+    return digests
+
+
+def test_position_conflict_is_isolated_from_healthy_siblings(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:position_conflict"
+    _insert_book(db_path, book_id)
+    first = _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:a",
+        chapter_index=1,
+        source_chapter_id="official_src:ch1a",
+    )
+    _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:b",
+        chapter_index=1,
+        source_chapter_id="official_src:ch1b",
+    )
+    healthy = _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:c",
+        chapter_index=2,
+        source_chapter_id="official_src:ch2",
+    )
+    processor = AggregateProcessor(db_path)
+
+    precheck = processor._validate_target_chapter_identity(
+        aggregate_book_id=book_id,
+        chapter_id=first,
+        chapter_index=1,
+        source_chapter_id="official_src:ch1a",
+    )
+    assert precheck["ok"] is False
+    assert precheck["reason"] == "position_conflict"
+
+    blocked = processor._write_chapter_result(
+        chapter_id=first,
+        aggregate_book_id=book_id,
+        title="第1章",
+        chapter_index=1,
+        status="processed",
+        content="冲突位置不应被写入。" * 40,
+        alignment_json={},
+        source_chapter_id="official_src:ch1a",
+    )
+    assert blocked["written"] is False
+    assert blocked["reason"] == "identity_conflict"
+    assert _get_chapter_row(db_path, first)["status"] == "pending"
+
+    written = processor._write_chapter_result(
+        chapter_id=healthy,
+        aggregate_book_id=book_id,
+        title="第2章",
+        chapter_index=2,
+        status="processed",
+        content="正常兄弟章应当照常写入。" * 40,
+        alignment_json={},
+        source_chapter_id="official_src:ch2",
+    )
+    assert written["written"] is True
+    assert written["sourceChapterId"] == "official_src:ch2"
+    healthy_row = _get_chapter_row(db_path, healthy)
+    assert healthy_row["status"] == "processed"
+    assert "正常兄弟章" in healthy_row["content"]
+
+
+def test_same_source_other_book_snapshot_is_never_reused_in_place(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:source_switch"
+    payload = {
+        "name": "测试书",
+        "author": "作者",
+        "primarySourceId": "official_src",
+        "sources": [
+            {"sourceId": "official_src", "bookId": "official_src:1"},
+            {"sourceId": "candidate_src", "bookId": "candidate_src:new", "score": 80},
+        ],
+    }
+    _insert_book(db_path, book_id, aggregate_payload=payload)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT INTO aggregate_book_sources
+               (aggregate_book_id, source_id, source_book_id, role, enabled)
+               VALUES (?, 'candidate_src', 'candidate_src:new', 'candidate', 1)""",
+            (book_id,),
+        )
+        conn.commit()
+    processor = AggregateProcessor(db_path)
+    processor._save_source_snapshot(
+        aggregate_book_id=book_id,
+        chapter_index=1,
+        source_id="candidate_src",
+        source_book_id="candidate_src:old",
+        source_chapter_id="candidate_src:old:ch1",
+        title="第1章",
+        raw_content="这是旧来源书的完整正文，不能被新映射复用。" * 40,
+        classification="captured",
+    )
+
+    selected = processor._try_snapshot_candidate_content(
+        chapter={
+            "aggregateBookId": book_id,
+            "chapterIndex": 1,
+            "title": "第1章",
+        },
+        payload=payload,
+        primary_source_id="official_src",
+        official_word_count=1200,
+    )
+
+    assert selected is not None
+    assert not selected.get("content")
+    assert selected.get("all_sources_failed") is True
+    with sqlite3.connect(db_path) as conn:
+        stored = conn.execute(
+            """SELECT source_book_id, clean_content FROM aggregate_source_snapshots
+               WHERE aggregate_book_id = ? AND source_id = 'candidate_src'""",
+            (book_id,),
+        ).fetchone()
+    assert stored[0] == "candidate_src:old"
+    assert "旧来源书" in stored[1]
+
+
+def test_rebuild_preserves_manual_and_skips_conflicted_positions(tmp_path, monkeypatch):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:rebuild_guards"
+    _insert_book(db_path, book_id)
+    manual = _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:manual",
+        chapter_index=1,
+        source_chapter_id="official_src:ch1",
+        manual_supplement=1,
+    )
+    _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:conflict-a",
+        chapter_index=2,
+        source_chapter_id="official_src:ch2a",
+    )
+    _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:conflict-b",
+        chapter_index=2,
+        source_chapter_id="official_src:ch2b",
+    )
+    processor = AggregateProcessor(db_path)
+    processor._save_source_snapshot(
+        aggregate_book_id=book_id,
+        chapter_index=1,
+        source_id="official_src",
+        source_book_id="official_src:1",
+        source_chapter_id="official_src:ch1",
+        title="第1章",
+        raw_content="人工补写的内容不应被本地重建覆盖。" * 40,
+        classification="full",
+    )
+    monkeypatch.setattr(
+        processor,
+        "_try_snapshot_candidate_content",
+        lambda **_kwargs: None,
+    )
+
+    result = processor.rebuild_book_from_snapshots(book_id)
+
+    assert result["rebuilt"] is True
+    assert result["networkAccessed"] is False
+    assert result["preservedManualChapters"] >= 1
+    assert result["skippedConflictChapters"] >= 1
+    manual_row = _get_chapter_row(db_path, manual)
+    assert manual_row["status"] == "pending"
+    with sqlite3.connect(db_path) as conn:
+        manual_flag = conn.execute(
+            "SELECT manual_supplement FROM aggregate_chapter_tasks WHERE chapter_id = ?",
+            (manual,),
+        ).fetchone()
+    assert manual_flag == (1,)
+
+
+def test_write_after_pause_is_blocked_and_manual_admin_write_still_allowed(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:late_write"
+    _insert_book(db_path, book_id)
+    chapter_id = _insert_chapter(db_path, book_id)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE aggregate_book_tasks SET status = 'paused' WHERE aggregate_book_id = ?",
+            (book_id,),
+        )
+        conn.commit()
+    processor = AggregateProcessor(db_path)
+
+    blocked = processor._write_chapter_result(
+        chapter_id=chapter_id,
+        aggregate_book_id=book_id,
+        title="第1章",
+        chapter_index=1,
+        status="processed",
+        content="暂停后迟到的结果不得写入。" * 40,
+        alignment_json={},
+        source_chapter_id="official_src:ch1",
+    )
+    assert blocked["written"] is False
+    assert blocked["reason"] == "book_inactive"
+    row = _get_chapter_row(db_path, chapter_id)
+    assert row["status"] == "pending"
+    assert row["contentFilePath"] == ""
+    with sqlite3.connect(db_path) as conn:
+        status = conn.execute(
+            "SELECT status FROM aggregate_book_tasks WHERE aggregate_book_id = ?",
+            (book_id,),
+        ).fetchone()[0]
+    assert status == "paused"
+
+    allowed = processor._write_chapter_result(
+        chapter_id=chapter_id,
+        aggregate_book_id=book_id,
+        title="第1章",
+        chapter_index=1,
+        status="processed",
+        content="管理员人工采纳仍应生效。" * 40,
+        alignment_json={},
+        source_chapter_id="official_src:ch1",
+        allow_overwrite_manual=True,
+        enforce_active_book=False,
+    )
+    assert allowed["written"] is True
+    assert "管理员人工采纳" in _get_chapter_row(db_path, chapter_id)["content"]
+
+
+def test_written_chapter_records_real_source_chapter_identity(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:identity_index"
+    _insert_book(db_path, book_id)
+    chapter_id = _insert_chapter(db_path, book_id)
+    processor = AggregateProcessor(db_path)
+
+    result = processor._write_chapter_result(
+        chapter_id=chapter_id,
+        aggregate_book_id=book_id,
+        title="第1章",
+        chapter_index=1,
+        status="processed",
+        content="正文身份需要写进索引与追踪。" * 40,
+        alignment_json={"selectedContentSource": "official"},
+        source_chapter_id="official_src:ch1",
+    )
+
+    assert result["written"] is True
+    assert result["sourceChapterId"] == "official_src:ch1"
+    book_dir = db_path.parent / "library" / "测试书_作者"
+    index_payload = json.loads((book_dir / "chapter_index.json").read_text(encoding="utf-8"))
+    entry = index_payload["chapters"][0]
+    assert entry["sourceChapterId"] == "official_src:ch1"
+    chapter_path = book_dir / entry["file"]
+    trace = SharedBookStorage().parse_trace_block(chapter_path.read_text(encoding="utf-8"))
+    assert trace["primarySource"]["chapterId"] == "official_src:ch1"
+
+
+def test_audit_aggregate_book_is_repeatable_and_read_only(tmp_path):
+    from app.services.aggregation_audit import audit_aggregate_book
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:audit_readonly"
+    _insert_book(db_path, book_id)
+    _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:a",
+        chapter_index=1,
+        source_chapter_id="official_src:ch1a",
+    )
+    _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:b",
+        chapter_index=1,
+        source_chapter_id="official_src:ch1b",
+    )
+    _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:synthetic",
+        chapter_index=3,
+        source_chapter_id=f"{book_id}:3",
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT INTO aggregate_book_sources
+               (aggregate_book_id, source_id, source_book_id, role, enabled)
+               VALUES (?, 'candidate_src', 'candidate_src:1', 'candidate', 1)""",
+            (book_id,),
+        )
+        conn.commit()
+
+    before = _db_and_library_digest(db_path)
+    first = audit_aggregate_book(
+        book_id,
+        db_path=db_path,
+        storage_root=tmp_path / "library",
+    )
+    second = audit_aggregate_book(
+        book_id,
+        db_path=db_path,
+        storage_root=tmp_path / "library",
+    )
+    after = _db_and_library_digest(db_path)
+
+    assert before == after
+    assert first["readOnly"] is True
+    assert first["found"] is True
+    assert {item["chapterIndex"] for item in first["positionConflicts"]} == {1}
+    assert [item["chapterId"] for item in first["syntheticSourceChapterIds"]] == [
+        f"{book_id}:synthetic"
+    ]
+    assert {item["sourceId"] for item in first["mappingsWithoutSnapshot"]} == {
+        "candidate_src"
+    }
+    for payload in (first, second):
+        payload.pop("checkedAt", None)
+    assert first == second
+
+# ── local aggregation (0.5.0 / phase 3.1) ───────────────────────────────────
+
+_PREVIEW_SENTENCES = (
+    "雨落在青石板上，像有人在屋檐下轻轻敲着一面旧鼓。",
+    "少年提着一盏将熄的灯，沿着巷子往城门的方向走。",
+    "他回头看了一眼那扇没有灯的木门，终于没有停下脚步。",
+    "城外的风比记忆里更冷，吹得灯芯一阵一阵地发颤。",
+    "他把灯举高了些，让那点光落在自己脚下的泥水里。",
+)
+LOCAL_PREVIEW = "".join(_PREVIEW_SENTENCES)
+LOCAL_WORD_COUNT = 600
+_VARIANT_BODIES = {
+    "a": "他数着脚下的石阶，一级一级，像数着这些年欠下的债。",
+    "b": "远处传来更鼓的声音，一下又一下，把夜色敲得更深。",
+    "c": "她站在桥头没有说话，只把伞往他那边挪了半寸。",
+}
+
+
+def _repeat_to(text: str, length: int) -> str:
+    out = text
+    while len(out) < length:
+        out += text
+    return out[:length]
+
+
+def _candidate_body(variant: str) -> str:
+    """Official preview + a variant tail: passes alignment, gate and length."""
+    return LOCAL_PREVIEW + "\n" + _repeat_to(_VARIANT_BODIES[variant], 480)
+
+
+def _local_candidate(source_id: str, variant: str, *, complete: bool = True):
+    import hashlib
+
+    from app.services.local_aggregator import LocalSourceCandidate
+
+    content = _candidate_body(variant)
+    return LocalSourceCandidate(
+        source_id=source_id,
+        source_book_id=f"{source_id}:book",
+        source_chapter_id=f"{source_id}:ch1",
+        version_id=f"version-{source_id}",
+        title="第1章 雨夜",
+        content=content,
+        content_hash=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        raw_content_hash="",
+        is_complete=complete,
+        quality_flag="full" if complete else "preview",
+        content_length=len(content),
+        observed_at="",
+        origin="local_version",
+    )
+
+
+def _local_manifest(**overrides):
+    from app.services.local_aggregator import LocalChapterManifest
+
+    base: dict[str, Any] = {
+        "aggregate_book_id": "book:local",
+        "target_chapter_id": "book:local:ch1",
+        "chapter_index": 1,
+        "target_title": "第1章 雨夜",
+        "primary_source_id": "official_src",
+        "primary_source_chapter_id": "official_src:ch1",
+        "book_name": "测试书",
+        "book_author": "作者",
+        "official_word_count": LOCAL_WORD_COUNT,
+        "official_preview": LOCAL_PREVIEW,
+        "input_fingerprint": "fp-local-test",
+    }
+    base.update(overrides)
+    return LocalChapterManifest(**base)
+
+
+def _local_aggregator(db_path):
+    from app.services.local_aggregator import LocalAggregator
+
+    processor = AggregateProcessor(db_path)
+    return processor, LocalAggregator(processor)
+
+
+def _enable_book_sources(db_path, book_id, pairs):
+    with sqlite3.connect(db_path) as conn:
+        for source_id, source_book_id, role in pairs:
+            conn.execute(
+                """INSERT INTO aggregate_book_sources
+                   (aggregate_book_id, source_id, source_book_id, role, enabled)
+                   VALUES (?, ?, ?, ?, 1)""",
+                (book_id, source_id, source_book_id, role),
+            )
+        conn.commit()
+
+
+def _set_chapter_word_count(db_path, chapter_id, word_count):
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE aggregate_chapter_tasks SET source_word_count = ? WHERE chapter_id = ?",
+            (int(word_count), chapter_id),
+        )
+        conn.commit()
+
+
+def _seed_source_version(
+    tmp_path,
+    db_path,
+    *,
+    book_id,
+    source_id,
+    source_book_id,
+    source_chapter_id,
+    content,
+    is_complete=True,
+):
+    import hashlib
+
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    version_id = hashlib.sha256(
+        f"{book_id}|{source_id}|{source_book_id}|{source_chapter_id}|{digest}".encode("utf-8")
+    ).hexdigest()[:32]
+    path = tmp_path / "versions" / f"{source_id}_{version_id}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO source_chapter_versions
+               (version_id, aggregate_book_id, source_id, source_book_id, source_chapter_id,
+                raw_content_hash, clean_content_hash, content_path, parser_version,
+                pagination_end_reason, is_complete, quality_flag, content_length,
+                first_seen_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local-test', 'complete', ?, ?, ?,
+                       datetime('now'), datetime('now'))""",
+            (
+                version_id,
+                book_id,
+                source_id,
+                source_book_id,
+                source_chapter_id,
+                digest,
+                digest,
+                str(path),
+                1 if is_complete else 0,
+                "ok" if is_complete else "preview",
+                len(content),
+            ),
+        )
+        conn.commit()
+    return version_id
+
+
+def _bind_source_chapter(
+    db_path,
+    *,
+    book_id,
+    target_chapter_id,
+    source_id,
+    source_book_id,
+    source_chapter_id,
+    version_id,
+    pending_generation=1,
+):
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO target_chapter_bindings
+               (aggregate_book_id, target_chapter_id, source_id, source_book_id,
+                source_chapter_id, source_version_id, anchor_version, match_basis,
+                confidence, policy_version, pending_generation, processed_generation,
+                status, reject_reason, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, '', 'local_test', 1.0, 'local-aggregation-v1',
+                       ?, 0, 'bound', '', datetime('now'))""",
+            (
+                book_id,
+                target_chapter_id,
+                source_id,
+                source_book_id,
+                source_chapter_id,
+                version_id,
+                int(pending_generation),
+            ),
+        )
+        conn.commit()
+
+
+def test_local_aggregator_module_has_no_network_or_catalog_imports():
+    import ast
+
+    module_path = (
+        Path(__file__).resolve().parents[2]
+        / "backend"
+        / "app"
+        / "services"
+        / "local_aggregator.py"
+    )
+    tree = ast.parse(module_path.read_text(encoding="utf-8"))
+    imported_modules: set[str] = set()
+    imported_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported_modules.add(node.module)
+            imported_names.update(alias.name for alias in node.names)
+
+    forbidden_modules = (
+        "httpx",
+        "aiohttp",
+        "requests",
+        "urllib",
+        "book_catalog",
+        "plugin_scheduler",
+    )
+    for module in imported_modules:
+        lowered = module.lower()
+        assert not any(token in lowered for token in forbidden_modules), module
+        assert lowered != "app.services.catalog", module
+    assert not imported_names & {"BookCatalog", "Catalog", "PluginScheduler"}
+
+
+@pytest.mark.asyncio
+async def test_strip_embedded_author_say_is_local_only_and_reverts_overstrip(
+    tmp_path, monkeypatch
+):
+    from app.services.reading_reviews import chapter_review_cache
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    processor = AggregateProcessor(db_path)
+
+    class _FailingCatalog:
+        calls = 0
+
+        async def chapter_reviews(self, chapter_id: str):
+            type(self).calls += 1
+            raise AssertionError("local aggregation must not fetch reviews")
+
+    content = "雨落在青石板上，少年提灯出城。" * 30
+    chapter = {"sourceChapterId": "official_src:ch-remote", "title": "第9章"}
+    cached_key = chapter["sourceChapterId"]
+    chapter_review_cache._items.pop(cached_key, None)
+    try:
+        local_only = await processor._strip_embedded_author_say(
+            catalog=_FailingCatalog(),
+            chapter=chapter,
+            content=content,
+        )
+        assert _FailingCatalog.calls == 0
+        assert local_only["content"] == content
+        assert local_only["stripped"] is False
+        assert local_only["reason"] == "no_local_reviews"
+
+        chapter_review_cache.set(
+            cached_key,
+            {"authorReviews": [{"content": "作家说的话在这里，足够长的一段内容。" * 3}]},
+        )
+        monkeypatch.setattr(
+            "app.services.author_say_strip.strip_overlapping_author_say",
+            lambda text, texts: "只剩一点",
+        )
+        reverted = await processor._strip_embedded_author_say(
+            catalog=_FailingCatalog(),
+            chapter=chapter,
+            content=content,
+        )
+        assert _FailingCatalog.calls == 0
+        assert reverted["content"] == content
+        assert reverted["stripped"] is False
+        assert reverted["reason"] == "unverified_strip_reverted"
+    finally:
+        chapter_review_cache._items.pop(cached_key, None)
+
+
+def test_local_aggregator_decide_skip_gates():
+    _processor, aggregator = _local_aggregator(Path("unused.db"))
+    manual = aggregator.decide(_local_manifest(manual_protected=True))
+    assert (manual.action, manual.reason) == ("skip", "manual_protected")
+    conflict = aggregator.decide(_local_manifest(position_conflict=True))
+    assert (conflict.action, conflict.reason) == ("skip", "position_conflict")
+
+
+def test_local_aggregator_decide_requires_official_anchor():
+    _processor, aggregator = _local_aggregator(Path("unused.db"))
+    cold = aggregator.decide(
+        _local_manifest(
+            official_preview="",
+            official_word_count=0,
+            candidates=(_local_candidate("a_src", "a"),),
+        )
+    )
+    assert (cold.action, cold.reason) == ("wait", "official_anchor_missing")
+    assert cold.diagnostics["anchorMissing"] is True
+
+    existing = aggregator.decide(
+        _local_manifest(
+            official_preview="",
+            official_word_count=0,
+            current_published_hash="published",
+            current_preview_only=False,
+        )
+    )
+    assert (existing.action, existing.reason) == ("keep_existing", "preserve_existing_full")
+
+
+def test_local_aggregator_decide_publishes_official_full_body():
+    _processor, aggregator = _local_aggregator(Path("unused.db"))
+    decision = aggregator.decide(
+        _local_manifest(official_full_content=_candidate_body("a"))
+    )
+    assert (decision.action, decision.reason) == ("publish_official", "official_full_body")
+    assert decision.preview_only is False
+
+
+def test_local_aggregator_decide_never_publishes_incomplete_versions():
+    _processor, aggregator = _local_aggregator(Path("unused.db"))
+    preview = aggregator.decide(
+        _local_manifest(candidates=(_local_candidate("a_src", "a", complete=False),))
+    )
+    assert (preview.action, preview.reason) == ("publish_preview", "official_preview_fallback")
+    assert preview.diagnostics["acceptedCount"] == 0
+
+    kept = aggregator.decide(
+        _local_manifest(
+            candidates=(_local_candidate("a_src", "a", complete=False),),
+            current_published_hash="published",
+            current_preview_only=False,
+        )
+    )
+    assert (kept.action, kept.reason) == ("keep_existing", "preserve_existing_full")
+
+
+def test_local_aggregator_decide_small_source_sets_publish():
+    _processor, aggregator = _local_aggregator(Path("unused.db"))
+    single = aggregator.decide(
+        _local_manifest(candidates=(_local_candidate("a_src", "a"),))
+    )
+    assert single.action == "publish_candidate"
+    assert single.selected_source_id == "a_src"
+
+    pair = aggregator.decide(
+        _local_manifest(
+            candidates=(
+                _local_candidate("a_src", "a"),
+                _local_candidate("b_src", "a"),
+            )
+        )
+    )
+    assert pair.action == "publish_candidate"
+    assert pair.diagnostics["acceptedCount"] == 2
+
+
+def test_local_aggregator_decide_three_sources_require_stable_majority():
+    _processor, aggregator = _local_aggregator(Path("unused.db"))
+    unanimous = aggregator.decide(
+        _local_manifest(
+            candidates=(
+                _local_candidate("a_src", "a"),
+                _local_candidate("b_src", "a"),
+                _local_candidate("c_src", "a"),
+            )
+        )
+    )
+    assert unanimous.action == "publish_candidate"
+    assert unanimous.diagnostics["stableConsensus"] is True
+
+    split = aggregator.decide(
+        _local_manifest(
+            candidates=(
+                _local_candidate("a_src", "a"),
+                _local_candidate("b_src", "a"),
+                _local_candidate("c_src", "b"),
+            )
+        )
+    )
+    assert split.action == "publish_preview"
+    assert split.reason == "no_supported_candidate"
+    assert split.diagnostics["stableConsensus"] is False
+    assert split.diagnostics["rejectedReason"] == "no_stable_majority"
+
+    unrelated = aggregator.decide(
+        _local_manifest(
+            candidates=(
+                _local_candidate("a_src", "a"),
+                _local_candidate("b_src", "b"),
+                _local_candidate("c_src", "c"),
+            )
+        )
+    )
+    assert unrelated.action == "publish_preview"
+    assert unrelated.reason == "no_supported_candidate"
+    assert unrelated.diagnostics.get("stableConsensus") is not True
+
+
+@pytest.mark.asyncio
+async def test_local_aggregation_publishes_candidate_and_noops_on_unchanged_inputs(
+    tmp_path, monkeypatch
+):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:local_candidate"
+    _insert_book(db_path, book_id)
+    _enable_book_sources(
+        db_path,
+        book_id,
+        [
+            ("official_src", f"official_src:{book_id}", "primary"),
+            ("candidate_src", f"candidate_src:{book_id}", "candidate"),
+        ],
+    )
+    chapter_id = _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:ch1",
+        chapter_index=1,
+        source_chapter_id="official_src:ch1",
+    )
+    _set_chapter_word_count(db_path, chapter_id, LOCAL_WORD_COUNT)
+
+    official_version = _seed_source_version(
+        tmp_path,
+        db_path,
+        book_id=book_id,
+        source_id="official_src",
+        source_book_id=f"official_src:{book_id}",
+        source_chapter_id="official_src:ch1",
+        content=LOCAL_PREVIEW,
+        is_complete=False,
+    )
+    candidate_version = _seed_source_version(
+        tmp_path,
+        db_path,
+        book_id=book_id,
+        source_id="candidate_src",
+        source_book_id=f"candidate_src:{book_id}",
+        source_chapter_id="candidate_src:ch1",
+        content=_candidate_body("a"),
+        is_complete=True,
+    )
+    _bind_source_chapter(
+        db_path,
+        book_id=book_id,
+        target_chapter_id=chapter_id,
+        source_id="official_src",
+        source_book_id=f"official_src:{book_id}",
+        source_chapter_id="official_src:ch1",
+        version_id=official_version,
+    )
+    _bind_source_chapter(
+        db_path,
+        book_id=book_id,
+        target_chapter_id=chapter_id,
+        source_id="candidate_src",
+        source_book_id=f"candidate_src:{book_id}",
+        source_chapter_id="candidate_src:ch1",
+        version_id=candidate_version,
+    )
+
+    processor = AggregateProcessor(db_path)
+    monkeypatch.setattr(processor, "_is_official_source", lambda _sid: False)
+
+    first = await processor.aggregate_local_only(book_id)
+    assert first["errors"] == []
+    detail = first["details"][0]
+    assert detail["decision"]["action"] == "publish_candidate"
+    assert detail["applied"] is True
+
+    book_dir = db_path.parent / "library" / "测试书_作者"
+    index_payload = json.loads((book_dir / "chapter_index.json").read_text(encoding="utf-8"))
+    entry = index_payload["chapters"][0]
+    assert entry["sourceChapterId"] == "official_src:ch1"
+    with sqlite3.connect(db_path) as conn:
+        anchors = conn.execute(
+            """SELECT source_id, processed_generation, anchor_version
+               FROM target_chapter_bindings
+               WHERE aggregate_book_id = ? AND target_chapter_id = ?""",
+            (book_id, chapter_id),
+        ).fetchall()
+    assert {row[0] for row in anchors} == {"official_src", "candidate_src"}
+    assert {int(row[1]) for row in anchors} == {1}
+    assert all(str(row[2]).startswith("fp:") for row in anchors)
+
+    # A newer observation timestamp is not part of the decision fingerprint.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE source_chapter_versions SET last_seen_at = datetime('now', '+1 hour')"
+        )
+        conn.commit()
+    second = await processor.aggregate_local_only(book_id)
+    assert second["details"][0]["decision"]["action"] == "noop_unchanged"
+    assert second["details"][0]["applied"] is False
+
+
+@pytest.mark.asyncio
+async def test_local_aggregation_anchor_row_makes_snapshot_only_chapter_repeatable(
+    tmp_path, monkeypatch
+):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:local_official"
+    _insert_book(db_path, book_id)
+    _enable_book_sources(
+        db_path,
+        book_id,
+        [("official_src", f"official_src:{book_id}", "primary")],
+    )
+    chapter_id = _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:ch1",
+        chapter_index=1,
+        source_chapter_id="official_src:ch1",
+    )
+    _set_chapter_word_count(db_path, chapter_id, LOCAL_WORD_COUNT)
+
+    processor = AggregateProcessor(db_path)
+    monkeypatch.setattr(processor, "_is_official_source", lambda _sid: True)
+    processor._save_source_snapshot(
+        aggregate_book_id=book_id,
+        chapter_index=1,
+        source_id="official_src",
+        source_book_id=f"official_src:{book_id}",
+        source_chapter_id="official_src:ch1",
+        title="第1章 雨夜",
+        raw_content=_candidate_body("a"),
+        classification="full",
+    )
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM target_chapter_bindings WHERE aggregate_book_id = ?",
+            (book_id,),
+        ).fetchone()[0] == 0
+
+    first = await processor.aggregate_local_only(book_id)
+    assert first["errors"] == []
+    assert first["details"][0]["decision"]["action"] == "publish_official"
+    assert first["details"][0]["applied"] is True
+
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            """SELECT source_id, source_chapter_id, match_basis, processed_generation,
+                      pending_generation, anchor_version
+               FROM target_chapter_bindings
+               WHERE aggregate_book_id = ? AND target_chapter_id = ?""",
+            (book_id, chapter_id),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == "official_src"
+    assert rows[0][1] == "official_src:ch1"
+    assert rows[0][2] == "local_anchor"
+    assert int(rows[0][3]) == int(rows[0][4])
+    assert str(rows[0][5]).startswith("fp:")
+
+    second = await processor.aggregate_local_only(book_id)
+    assert second["details"][0]["decision"]["action"] == "noop_unchanged"
+    assert second["details"][0]["applied"] is False
+
+
+@pytest.mark.asyncio
+async def test_local_aggregation_rejects_stale_generation(tmp_path, monkeypatch):
+    from app.services.local_aggregator import LocalAggregator
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:local_stale"
+    _insert_book(db_path, book_id)
+    _enable_book_sources(
+        db_path,
+        book_id,
+        [
+            ("official_src", f"official_src:{book_id}", "primary"),
+            ("candidate_src", f"candidate_src:{book_id}", "candidate"),
+        ],
+    )
+    chapter_id = _insert_chapter_row(
+        db_path,
+        book_id,
+        chapter_id=f"{book_id}:ch1",
+        chapter_index=1,
+        source_chapter_id="official_src:ch1",
+    )
+    _set_chapter_word_count(db_path, chapter_id, LOCAL_WORD_COUNT)
+    official_version = _seed_source_version(
+        tmp_path,
+        db_path,
+        book_id=book_id,
+        source_id="official_src",
+        source_book_id=f"official_src:{book_id}",
+        source_chapter_id="official_src:ch1",
+        content=LOCAL_PREVIEW,
+        is_complete=False,
+    )
+    candidate_version = _seed_source_version(
+        tmp_path,
+        db_path,
+        book_id=book_id,
+        source_id="candidate_src",
+        source_book_id=f"candidate_src:{book_id}",
+        source_chapter_id="candidate_src:ch1",
+        content=_candidate_body("a"),
+        is_complete=True,
+    )
+    _bind_source_chapter(
+        db_path,
+        book_id=book_id,
+        target_chapter_id=chapter_id,
+        source_id="official_src",
+        source_book_id=f"official_src:{book_id}",
+        source_chapter_id="official_src:ch1",
+        version_id=official_version,
+    )
+    _bind_source_chapter(
+        db_path,
+        book_id=book_id,
+        target_chapter_id=chapter_id,
+        source_id="candidate_src",
+        source_book_id=f"candidate_src:{book_id}",
+        source_chapter_id="candidate_src:ch1",
+        version_id=candidate_version,
+    )
+
+    processor = AggregateProcessor(db_path)
+    monkeypatch.setattr(processor, "_is_official_source", lambda _sid: False)
+
+    original_decide = LocalAggregator.decide
+
+    def _decide_then_bump(self, manifest):
+        decision = original_decide(self, manifest)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                """UPDATE target_chapter_bindings
+                   SET pending_generation = pending_generation + 1
+                   WHERE aggregate_book_id = ? AND target_chapter_id = ?""",
+                (book_id, manifest.target_chapter_id),
+            )
+            conn.commit()
+        return decision
+
+    monkeypatch.setattr(LocalAggregator, "decide", _decide_then_bump)
+
+    result = await processor.aggregate_local_only(book_id)
+    assert result["errors"] == []
+    detail = result["details"][0]
+    assert detail["decision"]["action"] == "stale_generation_rejected"
+    assert detail["decision"]["reason"] == "newer_pending_generation"
+    assert detail["applied"] is False
+    book_dir = db_path.parent / "library" / "测试书_作者"
+    assert not (book_dir / "chapter_index.json").exists()
+
+
+# ── indexed TOC matcher (0.5.0 / phase 3.3) ─────────────────────────────────
+
+def _toc_equivalence_cases() -> list[dict[str, Any]]:
+    continuous = [
+        {"index": i, "title": f"第{i}章 海上风云{i}"} for i in range(1, 5001)
+    ]
+    missing_index = [
+        {"title": f"第{i}章 海上风云{i}"} for i in range(1, 201)
+    ]
+    volume_restart = []
+    for volume in range(1, 6):
+        for chapter in range(1, 61):
+            volume_restart.append(
+                {"index": (volume - 1) * 60 + chapter,
+                 "title": f"第{volume}卷 第{chapter}章 风起云涌"}
+            )
+    notices = [
+        {"index": 1, "title": "第1章 开端"},
+        {"index": 2, "title": "请假条"},
+        {"index": 3, "title": "第3章 开端"},
+        {"index": 4, "title": "第4章 开端"},
+        {"index": 5, "title": "上架感言"},
+        {"index": 6, "title": "第6章 开端"},
+    ]
+    far_ordinal = [{"index": 660, "title": "第695章 风起"}]
+    return [
+        {"name": "continuous-5000", "chapters": continuous, "targets": [(1, "第1章 海上风云1"), (2500, "第2500章 海上风云2500"), (5000, "第5000章 海上风云5000")]},
+        {"name": "missing-index", "chapters": missing_index, "targets": [(1, "第1章 海上风云1"), (137, "第137章 海上风云137"), (200, "第200章 海上风云200")]},
+        {"name": "volume-restart", "chapters": volume_restart, "targets": [(1, "第1卷 第1章 风起云涌"), (61, "第2卷 第1章 风起云涌"), (300, "第5卷 第60章 风起云涌")]},
+        {"name": "notices-and-duplicates", "chapters": notices, "targets": [(1, "第1章 开端"), (3, "第3章 开端"), (6, "第6章 开端")]},
+        {"name": "distant-ordinal", "chapters": far_ordinal, "targets": [(700, "第700章 风起")]},
+        {"name": "unknown-target-index", "chapters": missing_index[:40], "targets": [(0, "第7章 海上风云7")]},
+    ]
+
+
+def test_indexed_toc_matcher_is_equivalent_to_legacy_everywhere(tmp_path):
+    from app.services import toc_matcher
+    from app.services.toc_matcher import build_toc_index
+
+    processor = AggregateProcessor(_setup_db(tmp_path, ai_enabled=False))
+    for case in _toc_equivalence_cases():
+        chapters = case["chapters"]
+        toc_index = build_toc_index(
+            chapters, ordinal_extractor=processor._chapter_ordinal_from_title
+        )
+        assert toc_index.entries, case["name"]
+        if case["name"] == "continuous-5000":
+            selected = toc_matcher._prefilter(
+                toc_index,
+                target_index=2500,
+                target_ordinal=2500,
+                max_index_drift=30,
+                ordinal_window=5,
+            )
+            assert len(selected) <= 65
+        for target_index, target_title in case["targets"]:
+            legacy = processor._match_candidate_toc_entries_legacy(
+                cand_chapters=chapters,
+                target_index=target_index,
+                target_title=target_title,
+            )
+            indexed = processor._match_candidate_toc_entries(
+                cand_chapters=chapters,
+                target_index=target_index,
+                target_title=target_title,
+                toc_index=toc_index,
+            )
+            assert [id(item) for item in indexed] == [id(item) for item in legacy], (
+                case["name"],
+                target_index,
+                target_title,
+            )
+
+
+def test_indexed_toc_matcher_keeps_missing_indexes_unnumbered(tmp_path):
+    from app.services.toc_matcher import build_toc_index
+
+    chapters = [{"title": f"第{i}章 海上风云{i}"} for i in range(1, 6)]
+    chapters.insert(2, {"index": 0, "title": "公告"})
+    processor = AggregateProcessor(_setup_db(tmp_path, ai_enabled=False))
+    index = build_toc_index(
+        chapters, ordinal_extractor=processor._chapter_ordinal_from_title
+    )
+    assert [entry.index for entry in index.entries] == [1, 2, 3, 4, 5, 6]
+    assert [entry.raw_order for entry in index.entries] == [1, 2, 3, 4, 5, 6]
+    assert index.entries[2].explicit_index is False
+
+
+def test_shadow_match_reports_offsets_segments_and_review_flags(tmp_path):
+    from app.services.toc_matcher import shadow_match_toc_entries
+
+    processor = AggregateProcessor(_setup_db(tmp_path, ai_enabled=False))
+    official = [
+        {"index": i, "title": f"第{i}章 海上风云{i}"} for i in range(1, 41)
+    ]
+    candidate: list[dict[str, Any]] = []
+    for i in range(1, 21):
+        candidate.append({"index": i - 2, "title": f"第{i}章 海上风云{i}"})
+    for i in range(21, 41):
+        candidate.append({"index": i - 9, "title": f"第{i}章 海上风云{i}"})
+    official_before = [dict(item) for item in official]
+    candidate_before = [dict(item) for item in candidate]
+
+    report = shadow_match_toc_entries(
+        official,
+        candidate,
+        ordinal_extractor=processor._chapter_ordinal_from_title,
+        title_rank_fn=processor._candidate_title_match_rank,
+        distant_allowed_fn=processor._distant_ordinal_match_allowed,
+        window=10,
+    )
+
+    assert report["anchorCount"] == 40
+    assert report["medianOffset"] == -5.5
+    assert report["segments"], "a shift from -2 to -9 must be reported"
+    assert report["segments"][0]["fromOfficialIndex"] == 20
+    assert report["segments"][0]["toOfficialIndex"] == 21
+    assert report["segments"][0]["offsetJump"] == 7
+    assert len(report["segments"]) == 1
+    assert official == official_before
+    assert candidate == candidate_before
+
+    # A segment shift is explained by the local median, so it is not "review";
+    # a single outlier inside a steady segment is.
+    outlier_official = [
+        {"index": i, "title": f"第{i}章 孤岛{i}"} for i in range(1, 21)
+    ]
+    outlier_candidate = [
+        {
+            "index": 2 if i == 10 else i - 1,
+            "title": f"第{i}章 孤岛{i}",
+        }
+        for i in range(1, 21)
+    ]
+    outlier_report = shadow_match_toc_entries(
+        outlier_official,
+        outlier_candidate,
+        ordinal_extractor=processor._chapter_ordinal_from_title,
+        title_rank_fn=processor._candidate_title_match_rank,
+        distant_allowed_fn=processor._distant_ordinal_match_allowed,
+        window=10,
+    )
+    assert [item["officialIndex"] for item in outlier_report["needsReview"]] == [10]
+
+    # A steady catalog has a single offset and nothing to review.
+    steady = [
+        {"index": i - 3, "title": f"第{i}章 海上风云{i}"} for i in range(1, 41)
+    ]
+    steady_report = shadow_match_toc_entries(
+        official,
+        steady,
+        ordinal_extractor=processor._chapter_ordinal_from_title,
+        title_rank_fn=processor._candidate_title_match_rank,
+        distant_allowed_fn=processor._distant_ordinal_match_allowed,
+        window=10,
+    )
+    assert steady_report["medianOffset"] == -3
+    assert steady_report["segments"] == []
+    assert steady_report["needsReview"] == []
+
+
+# ── cross-position diagnosis (0.5.0 / phase 3.4) ─────────────────────────────
+
+
+def _cp_preview(index: int) -> str:
+    return (
+        f"第{index}章 风起云涌开篇"
+        + "山间雾气未散" * 4
+        + f"独有线索{index}"
+        + "云海翻涌" * 16
+        + f"收束{index}"
+    )
+
+
+def _cp_candidate(index: int) -> str:
+    return _cp_preview(index) + f"后续正文{index}" + "潮起潮落" * 40
+
+
+def _cp_seed_book(db_path, book_id, *, primary="official_src", third_party=("third_a",)):
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO aggregate_book_tasks
+            (aggregate_book_id, name, author, primary_book_id, primary_source_id,
+             status, created_at, updated_at)
+            VALUES (?, '跨位书', '作者', ?, ?, 'active', datetime('now'), datetime('now'))
+            """,
+            (book_id, f"{primary}:{book_id}", primary),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO aggregate_book_sources
+            (aggregate_book_id, source_id, source_book_id, role, enabled)
+            VALUES (?, ?, ?, 'primary', 1)
+            """,
+            (book_id, primary, f"{primary}-{book_id}"),
+        )
+        for source_id in third_party:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO aggregate_book_sources
+                (aggregate_book_id, source_id, source_book_id, role, enabled)
+                VALUES (?, ?, ?, 'candidate', 1)
+                """,
+                (book_id, source_id, f"{source_id}-{book_id}"),
+            )
+        conn.commit()
+
+
+def _cp_seed_task(
+    db_path,
+    book_id,
+    index,
+    *,
+    title=None,
+    published=False,
+    manual=False,
+    source_chapter_id=None,
+    word_count=0,
+):
+    chapter_id = f"{book_id}:ch{index}"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO aggregate_chapter_tasks
+            (chapter_id, aggregate_book_id, source_chapter_id, chapter_index, title,
+             status, content_length, preview_only, source_word_count,
+             manual_supplement, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, datetime('now'), datetime('now'))
+            """,
+            (
+                chapter_id,
+                book_id,
+                source_chapter_id or f"official_src:src-{index}",
+                index,
+                title or f"第{index}章 风起云涌开篇",
+                "processed" if published else "pending",
+                2000 if published else 0,
+                int(word_count or 0),
+                int(1 if manual else 0),
+            ),
+        )
+        conn.commit()
+    return chapter_id
+
+
+def _cp_seed_snapshot(
+    db_path,
+    book_id,
+    index,
+    source_id,
+    *,
+    title,
+    content,
+    source_chapter_id,
+    source_book_id,
+):
+    import hashlib
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO aggregate_source_snapshots
+            (aggregate_book_id, chapter_index, source_id, source_book_id,
+             source_chapter_id, title, raw_content, clean_content, content_hash,
+             word_count, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            """,
+            (
+                book_id,
+                index,
+                source_id,
+                source_book_id,
+                source_chapter_id,
+                title,
+                content,
+                content,
+                hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                len(content.replace(" ", "")),
+            ),
+        )
+        conn.commit()
+
+
+def _cp_seed_official(
+    db_path,
+    book_id,
+    index,
+    *,
+    title=None,
+    content=None,
+    source_chapter_id=None,
+    source_book_id=None,
+):
+    _cp_seed_snapshot(
+        db_path,
+        book_id,
+        index,
+        "official_src",
+        title=title or f"第{index}章 风起云涌开篇",
+        content=content or _cp_preview(index),
+        source_chapter_id=source_chapter_id or f"official_src:src-{index}",
+        source_book_id=source_book_id or book_id,
+    )
+
+
+def _cp_seed_third(
+    db_path,
+    book_id,
+    old_index,
+    source_id,
+    *,
+    target_index,
+    chapter_suffix="",
+    title=None,
+    content=None,
+    source_book_id=None,
+):
+    _cp_seed_snapshot(
+        db_path,
+        book_id,
+        old_index,
+        source_id,
+        title=title or f"第{target_index}章 风起云涌开篇",
+        content=content or _cp_candidate(target_index),
+        source_chapter_id=f"{source_id}:ch{target_index}{chapter_suffix}",
+        source_book_id=source_book_id or f"{source_id}-{book_id}",
+    )
+
+
+def _cp_target(report: dict[str, Any], index: int) -> dict[str, Any]:
+    for item in report["targets"]:
+        if item["targetIndex"] == index:
+            return item
+    raise AssertionError(f"target {index} missing: {report['targets']}")
+
+
+def _cp_candidate_for(target: dict[str, Any], source_id: str) -> dict[str, Any]:
+    for item in target["candidates"]:
+        if item["sourceId"] == source_id:
+            return item
+    raise AssertionError(f"source {source_id} missing: {target['candidates']}")
+
+
+def _db_and_library_digest(db_path: Path) -> dict[str, Any]:
+    import hashlib
+
+    def file_hash(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    files: dict[str, Any] = {}
+    if db_path.is_file():
+        files[str(db_path)] = file_hash(db_path)
+    # ``-shm`` is SQLite's shared-memory index; a read-only WAL connection
+    # rewrites it without touching the database or any library file. An empty
+    # ``-wal`` file is likewise created by a read-only connection and carries
+    # no data, so it must not count as a mutation.
+    wal = Path(str(db_path) + "-wal")
+    if wal.is_file() and wal.stat().st_size > 0:
+        files[str(wal)] = file_hash(wal)
+    library = db_path.parent / "library"
+    tree: list[tuple[str, str]] = []
+    if library.is_dir():
+        for item in sorted(library.rglob("*")):
+            if item.is_file():
+                tree.append(
+                    (str(item.relative_to(library)), file_hash(item))
+                )
+    files["library"] = tree
+    return files
+
+
+def test_cross_position_unique_snippet_hit_and_readonly_digest(tmp_path):
+    from app.services.cross_position_locator import diagnose_book_cross_position
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    _cp_seed_book(db_path, "cp-book")
+    _cp_seed_task(db_path, "cp-book", 15, word_count=0)
+    _cp_seed_task(db_path, "cp-book", 20, word_count=270)
+    _cp_seed_official(db_path, "cp-book", 15)
+    _cp_seed_official(db_path, "cp-book", 20)
+    # Two different old positions both look like target 20: one (target,
+    # source) vote survives.
+    _cp_seed_third(db_path, "cp-book", 15, "third_a", target_index=20)
+    _cp_seed_third(
+        db_path, "cp-book", 16, "third_a", target_index=20, chapter_suffix="dup"
+    )
+    _cp_seed_task(db_path, "cp-book", 16, word_count=0)
+
+    before = _db_and_library_digest(db_path)
+    report = diagnose_book_cross_position(db_path, "cp-book", window=10)
+    after = _db_and_library_digest(db_path)
+
+    assert report["readOnly"] is True
+    assert report["bookId"] == "cp-book"
+    assert report["summary"]["thirdPartySnapshotsEligible"] == 2
+    assert report["summary"]["snippetHitSnapshots"] == 2
+    target = _cp_target(report, 20)
+    assert len(target["candidates"]) == 1
+    candidate = target["candidates"][0]
+    assert candidate["sourceId"] == "third_a"
+    assert candidate["oldIndex"] == 15
+    assert candidate["lengthGate"]["passed"] is True
+    assert candidate["alignment"]["alignmentPassed"] is True
+    assert candidate["neighborSupport"]["passed"] is False
+    assert before == after
+
+
+def test_cross_position_skips_short_preview_and_ambiguous_template_anchors(tmp_path):
+    from app.services.cross_position_locator import diagnose_book_cross_position
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    _cp_seed_book(db_path, "cp-short")
+    _cp_seed_task(db_path, "cp-short", 1, word_count=40)
+    _cp_seed_official(db_path, "cp-short", 1, content="第1章 短")
+    _cp_seed_third(db_path, "cp-short", 2, "third_a", target_index=1, content="短" * 200)
+    _cp_seed_task(db_path, "cp-short", 2, word_count=0)
+
+    short_report = diagnose_book_cross_position(db_path, "cp-short", window=10)
+    assert short_report["summary"]["shortPreviewSkipped"] >= 1
+    assert short_report["summary"]["targetsWithSnippetHit"] == 0
+
+    # Two official chapters share the same template window: both anchors are
+    # dropped instead of pointing at each other.
+    template = "全体注意" + "风起云涌" * 30
+    _cp_seed_book(db_path, "cp-template")
+    _cp_seed_task(db_path, "cp-template", 1, word_count=270)
+    _cp_seed_task(db_path, "cp-template", 2, word_count=270)
+    _cp_seed_official(db_path, "cp-template", 1, content=template + "第一章的独有收尾")
+    _cp_seed_official(db_path, "cp-template", 2, content=template + "第二章的独有收尾")
+    _cp_seed_task(db_path, "cp-template", 3, word_count=0)
+    _cp_seed_third(
+        db_path,
+        "cp-template",
+        3,
+        "third_a",
+        target_index=1,
+        content=template + "第三方额外正文" + "潮起潮落" * 40,
+    )
+
+    template_report = diagnose_book_cross_position(db_path, "cp-template", window=10)
+    assert template_report["summary"]["ambiguousTemplateAnchors"] >= 1
+    assert template_report["summary"]["ambiguousTemplateAnchorChapters"] >= 2
+    assert template_report["summary"]["targetsWithSnippetHit"] == 0
+
+
+def test_cross_position_bilateral_neighbors_window_and_rejections(tmp_path):
+    from app.services.cross_position_locator import diagnose_book_cross_position
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    _cp_seed_book(db_path, "cp-window", third_party=("third_a", "third_b"))
+    for index in (15, 20, 25, 30):
+        _cp_seed_task(db_path, "cp-window", index, word_count=270)
+        _cp_seed_official(db_path, "cp-window", index)
+    for source_id in ("third_a", "third_b"):
+        _cp_seed_third(db_path, "cp-window", 15, source_id, target_index=20)
+        _cp_seed_third(db_path, "cp-window", 20, source_id, target_index=25)
+        _cp_seed_third(db_path, "cp-window", 25, source_id, target_index=30)
+
+    report = diagnose_book_cross_position(db_path, "cp-window", window=10)
+
+    middle = _cp_candidate_for(_cp_target(report, 25), "third_a")
+    assert middle["neighborSupport"]["passed"] is True
+    assert middle["neighborSupport"]["left"]["targetIndex"] == 20
+    assert middle["neighborSupport"]["right"]["targetIndex"] == 30
+    assert middle["neighborSupport"]["left"]["offsetDiff"] == 0
+    assert middle["neighborSupport"]["right"]["offsetDiff"] == 0
+    assert report["summary"]["bilateralTargets"] == 1
+    assert report["summary"]["bilateralTwoSourceTargets"] == 1
+
+    # A right neighbour whose offset differs by 3 must not support the centre.
+    _cp_seed_book(db_path, "cp-jump", third_party=("third_c",))
+    for index in (15, 20, 22, 25, 30):
+        _cp_seed_task(db_path, "cp-jump", index, word_count=270)
+        _cp_seed_official(db_path, "cp-jump", index)
+    _cp_seed_third(db_path, "cp-jump", 15, "third_c", target_index=20)
+    _cp_seed_third(db_path, "cp-jump", 20, "third_c", target_index=25)
+    _cp_seed_third(db_path, "cp-jump", 22, "third_c", target_index=30)
+
+    jump_report = diagnose_book_cross_position(db_path, "cp-jump", window=10)
+    jump_middle = _cp_candidate_for(_cp_target(jump_report, 25), "third_c")
+    assert jump_middle["neighborSupport"]["passed"] is False
+    assert jump_middle["neighborSupport"]["reason"] == "offset_jump_exceeded"
+
+    # The right neighbour reuses the centre's source chapter id.
+    _cp_seed_book(db_path, "cp-dup", third_party=("third_d",))
+    for index in (15, 20, 25, 30):
+        _cp_seed_task(db_path, "cp-dup", index, word_count=270)
+        _cp_seed_official(db_path, "cp-dup", index)
+    _cp_seed_third(db_path, "cp-dup", 15, "third_d", target_index=20)
+    _cp_seed_third(db_path, "cp-dup", 20, "third_d", target_index=25)
+    _cp_seed_snapshot(
+        db_path,
+        "cp-dup",
+        25,
+        "third_d",
+        title="第30章 风起云涌开篇",
+        content=_cp_candidate(30),
+        source_chapter_id="third_d:ch25",
+        source_book_id="third_d-cp-dup",
+    )
+
+    dup_report = diagnose_book_cross_position(db_path, "cp-dup", window=10)
+    dup_middle = _cp_candidate_for(_cp_target(dup_report, 25), "third_d")
+    assert dup_middle["neighborSupport"]["passed"] is False
+    assert dup_middle["neighborSupport"]["reason"] == "duplicate_source_chapter_id"
+
+
+def test_cross_position_console_route_calls_locator_and_handles_404(
+    tmp_path, monkeypatch
+):
+    from fastapi import HTTPException
+
+    import app.api.console as console
+    import app.config as app_config
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    _cp_seed_book(db_path, "cp-route")
+    monkeypatch.setattr(app_config, "DB_PATH", db_path)
+    monkeypatch.setattr(console.auth_service, "require_admin", lambda request: None)
+
+    report = console.get_library_book_cross_position_diagnosis(
+        object(), "cp-route", window=10
+    )
+    assert report["readOnly"] is True
+    assert report["bookId"] == "cp-route"
+
+    with pytest.raises(HTTPException) as excinfo:
+        console.get_library_book_cross_position_diagnosis(
+            object(), "missing-book", window=10
+        )
+    assert excinfo.value.status_code == 404
+
+
+def test_cross_position_flags_old_position_published_warning(tmp_path):
+    from app.services.cross_position_locator import diagnose_book_cross_position
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    _cp_seed_book(db_path, "cp-published")
+    # The old position already holds published prose: moving it is forbidden.
+    _cp_seed_task(db_path, "cp-published", 9, published=True, word_count=270)
+    _cp_seed_task(db_path, "cp-published", 20, word_count=270)
+    _cp_seed_official(db_path, "cp-published", 9)
+    _cp_seed_official(db_path, "cp-published", 20)
+    _cp_seed_third(db_path, "cp-published", 9, "third_a", target_index=20)
+
+    report = diagnose_book_cross_position(db_path, "cp-published", window=10)
+
+    candidate = _cp_candidate_for(_cp_target(report, 20), "third_a")
+    assert candidate["oldPositionPublished"] is True
+    assert any(
+        warning["code"] == "old_position_published"
+        and warning["targetIndex"] == 20
+        and warning["oldIndex"] == 9
+        for warning in report["warnings"]
+    )
+
+
+# ── phase 4.1 (0.5.1): candidate limit, review budget, completion window ─────
+
+
+def _seed_official_full_snapshot(db_path, book_id, index):
+    """Give one target a full main-source body so a review actually publishes."""
+    import hashlib
+
+    body = f"第{index}章正文。" + "雨落在青石板上，少年提灯出城。" * 20
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO aggregate_source_snapshots
+                (aggregate_book_id, chapter_index, source_id, source_book_id,
+                 source_chapter_id, title, source_chapter_url, raw_content,
+                 clean_content, content_hash, word_count, classification,
+                 fetched_at, updated_at)
+            VALUES (?, ?, 'official_src', ?, ?, ?, '', ?, ?, ?, ?, 'full',
+                    datetime('now'), datetime('now'))
+            """,
+            (
+                book_id,
+                index,
+                f"official_src:{book_id}",
+                f"official_src:ch{index}",
+                f"第{index}章",
+                body,
+                body,
+                hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                len(body),
+            ),
+        )
+        conn.commit()
+
+
+def test_local_candidate_limit_keeps_full_accepted_set_for_diagnostics():
+    _processor, aggregator = _local_aggregator(Path("unused.db"))
+    candidates = tuple(
+        _local_candidate(f"{name}_src", "a") for name in ("a", "b", "c", "d")
+    )
+
+    decision = aggregator.decide(
+        _local_manifest(candidates=candidates), candidate_limit=1
+    )
+
+    assert decision.action == "publish_candidate"
+    assert decision.diagnostics["acceptedCount"] == 4
+    assert decision.diagnostics["comparedCount"] == 1
+    assert decision.diagnostics["candidateLimit"] == 1
+    assert decision.diagnostics["candidateLimitApplied"] is True
+    assert decision.diagnostics["singleSourceCap"] is True
+    assert decision.diagnostics["multiSourceConsensusClaimed"] is False
+    assert decision.alignment_json["crossSourceConsensusMode"] == "single_source"
+    assert decision.alignment_json["crossSourceAcceptedCount"] == 4
+    assert decision.alignment_json["crossSourceComparedCount"] == 1
+
+    unlimited = aggregator.decide(_local_manifest(candidates=candidates))
+
+    assert unlimited.diagnostics["acceptedCount"] == 4
+    assert unlimited.diagnostics["comparedCount"] == 4
+    assert unlimited.diagnostics["candidateLimitApplied"] is False
+    assert unlimited.diagnostics["singleSourceCap"] is False
+    assert unlimited.diagnostics["stableConsensus"] is True
+
+
+def test_local_candidate_limit_does_not_drop_the_eighth_qualifying_candidate():
+    import hashlib
+
+    from app.services.local_aggregator import LocalSourceCandidate
+
+    _processor, aggregator = _local_aggregator(Path("unused.db"))
+    junk = _repeat_to(
+        "这是完全不同的另一段内容，不含任何官方预览句子。",
+        len(_candidate_body("a")),
+    )
+    noise = tuple(
+        LocalSourceCandidate(
+            source_id=f"noise_{index}_src",
+            source_book_id=f"noise_{index}_src:book",
+            source_chapter_id=f"noise_{index}_src:ch1",
+            version_id=f"version-noise-{index}",
+            title="第1章 雨夜",
+            content=junk,
+            content_hash=hashlib.sha256(junk.encode("utf-8")).hexdigest(),
+            raw_content_hash="",
+            is_complete=True,
+            quality_flag="full",
+            content_length=len(junk),
+            observed_at="",
+            origin="local_version",
+        )
+        for index in range(7)
+    )
+    eighth = _local_candidate("h_src", "a")
+
+    decision = aggregator.decide(
+        _local_manifest(candidates=(*noise, eighth)), candidate_limit=1
+    )
+
+    assert decision.diagnostics["acceptedCount"] == 1
+    assert decision.diagnostics["comparedCount"] == 1
+    assert decision.action == "publish_candidate"
+    assert decision.selected_source_id == "h_src"
+
+
+@pytest.mark.asyncio
+async def test_historical_review_batch_respects_persisted_budget(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:review-budget"
+    _insert_book(db_path, book_id)
+    for index in range(1, 4):
+        _insert_chapter(db_path, book_id, index=index)
+        _seed_official_full_snapshot(db_path, book_id, index)
+    _processor, aggregator = _local_aggregator(db_path)
+    now = datetime(2026, 3, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    first = await aggregator.run_historical_review_batch(
+        book_id, now=now, budget_30m=2, budget_daily=24
+    )
+
+    assert first["targetCount"] == 3
+    assert first["reviewedCount"] == 2
+    assert first["budget"]["attempted"] == 2
+    assert first["budget"]["remaining"]["review_30m"] == 0
+    assert first["stoppedReason"] == "review_budget_exhausted"
+
+    _new_processor, restarted = _local_aggregator(db_path)
+    blocked = await restarted.run_historical_review_batch(
+        book_id, now=now + timedelta(minutes=1), budget_30m=2, budget_daily=24
+    )
+
+    assert blocked["reviewedCount"] == 0
+    assert blocked["budget"]["attempted"] == 0
+    assert blocked["stoppedReason"] == "review_budget_exhausted"
+
+    next_window = await restarted.run_historical_review_batch(
+        book_id, now=now + timedelta(minutes=31), budget_30m=2, budget_daily=24
+    )
+
+    assert next_window["reviewedCount"] == 1
+    assert next_window["budget"]["attempted"] == 1
+    assert next_window["stoppedReason"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_historical_review_batch_daily_budget_rolls_over(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:review-daily"
+    _insert_book(db_path, book_id)
+    for index in range(1, 31):
+        _insert_chapter(db_path, book_id, index=index)
+        _seed_official_full_snapshot(db_path, book_id, index)
+    _processor, aggregator = _local_aggregator(db_path)
+    now = datetime(2026, 4, 1, 0, 10, 0, tzinfo=timezone.utc)
+
+    first = await aggregator.run_historical_review_batch(
+        book_id, now=now, budget_30m=100, budget_daily=24
+    )
+
+    assert first["reviewedCount"] == 24
+    assert first["budget"]["remaining"]["review_daily"] == 0
+    assert first["stoppedReason"] == "review_budget_exhausted"
+
+    next_day = await aggregator.run_historical_review_batch(
+        book_id, now=now + timedelta(days=1), budget_30m=100, budget_daily=24
+    )
+
+    assert next_day["reviewedCount"] == 6
+    assert next_day["budget"]["remaining"]["review_daily"] == 18
+    assert next_day["stoppedReason"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_historical_review_batch_stops_inactive_book_without_budget(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:review-paused"
+    _insert_book(db_path, book_id)
+    _insert_chapter(db_path, book_id, index=1)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE aggregate_book_tasks SET status = 'paused' WHERE aggregate_book_id = ?",
+            (book_id,),
+        )
+        conn.commit()
+    _processor, aggregator = _local_aggregator(db_path)
+
+    result = await aggregator.run_historical_review_batch(
+        book_id, now=datetime(2026, 5, 1, tzinfo=timezone.utc)
+    )
+
+    assert result["stoppedReason"] == "book_inactive"
+    assert result["reviewedCount"] == 0
+    with sqlite3.connect(db_path) as conn:
+        usage = conn.execute(
+            "SELECT COUNT(*) FROM collector_budget_usage WHERE source_id = '__local_review__'"
+        ).fetchone()[0]
+    assert usage == 0
+
+
+@pytest.mark.asyncio
+async def test_historical_review_batch_completion_window_scope_and_expiry(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:review-window"
+    _insert_book(db_path, book_id)
+    for index in range(1, 4):
+        _insert_chapter(db_path, book_id, index=index)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE aggregate_book_tasks
+            SET book_status = 'completed', settings_json = ?
+            WHERE aggregate_book_id = ?
+            """,
+            (
+                json.dumps(
+                    {
+                        "completionReviewFreezeAt": "2026-07-01 00:00:00",
+                        "completionReviewDeadlineAt": "2026-07-08 00:00:00",
+                        "completionFrozenChapterIds": [f"{book_id}:ch2"],
+                    }
+                ),
+                book_id,
+            ),
+        )
+        conn.commit()
+    _processor, aggregator = _local_aggregator(db_path)
+
+    in_window = await aggregator.run_historical_review_batch(
+        book_id,
+        now=datetime(2026, 7, 3, tzinfo=timezone.utc),
+        budget_30m=10,
+        budget_daily=100,
+    )
+
+    assert in_window["completionWindow"]["expired"] is False
+    assert [detail["chapterId"] for detail in in_window["details"]] == [
+        f"{book_id}:ch2"
+    ]
+
+    expired = await aggregator.run_historical_review_batch(
+        book_id, now=datetime(2026, 7, 9, tzinfo=timezone.utc)
+    )
+
+    assert expired["stoppedReason"] == "completion_window_expired"
+    assert expired["completionWindow"]["expired"] is True
+    assert expired["reviewedCount"] == 0
+
+
+def test_completion_window_expiry_archives_book_but_not_paused_books(tmp_path):
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "book:completed-window"
+    _insert_book(db_path, book_id)
+    _insert_chapter(db_path, book_id, index=1)
+    _insert_chapter(db_path, book_id, index=2)
+    paused_id = "book:completed-paused"
+    _insert_book(db_path, paused_id)
+    _insert_chapter(db_path, paused_id, index=1)
+    deadline = "2026-06-01 00:00:00"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE aggregate_book_tasks
+            SET book_status = 'completed', total_chapters = 2, settings_json = ?
+            WHERE aggregate_book_id = ?
+            """,
+            (json.dumps({"completionReviewDeadlineAt": deadline}), book_id),
+        )
+        conn.execute(
+            """
+            UPDATE aggregate_book_tasks
+            SET status = 'paused', book_status = 'completed', total_chapters = 1,
+                settings_json = ?
+            WHERE aggregate_book_id = ?
+            """,
+            (json.dumps({"completionReviewDeadlineAt": deadline}), paused_id),
+        )
+        conn.commit()
+
+    processor = AggregateProcessor(db_path)
+    processor._refresh_shared_book_state(
+        book_id, now=datetime(2026, 6, 2, tzinfo=timezone.utc)
+    )
+    processor._refresh_shared_book_state(
+        paused_id, now=datetime(2026, 6, 2, tzinfo=timezone.utc)
+    )
+
+    with sqlite3.connect(db_path) as conn:
+        archived = conn.execute(
+            "SELECT status, archived_at, settings_json FROM aggregate_book_tasks WHERE aggregate_book_id = ?",
+            (book_id,),
+        ).fetchone()
+        paused = conn.execute(
+            "SELECT status FROM aggregate_book_tasks WHERE aggregate_book_id = ?",
+            (paused_id,),
+        ).fetchone()
+    assert archived[0] == "archived"
+    assert archived[1]
+    assert "completionWindowExpiredAt" in json.loads(archived[2])
+
+    processor._refresh_shared_book_state(
+        book_id, now=datetime(2026, 6, 3, tzinfo=timezone.utc)
+    )
+    with sqlite3.connect(db_path) as conn:
+        still_archived = conn.execute(
+            "SELECT status, archived_at FROM aggregate_book_tasks WHERE aggregate_book_id = ?",
+            (book_id,),
+        ).fetchone()
+    assert still_archived[0] == "archived"
+    assert still_archived[1] == archived[1]
+    assert paused[0] == "paused"
+
+
+
+# ── cross-position recovery (0.5.1 / phase 4.2) ──────────────────────────────
+
+
+def _cp_recover_fixture(
+    tmp_path,
+    *,
+    third_party=("third_a", "third_b"),
+    book_id="cp-recover",
+):
+    from app.services.aggregate_processor import AggregateProcessor
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    _cp_seed_book(db_path, book_id, third_party=third_party)
+    for index in range(10, 41):
+        _cp_seed_task(db_path, book_id, index, word_count=270)
+        _cp_seed_official(db_path, book_id, index)
+    for source_id in third_party:
+        _cp_seed_third(db_path, book_id, 15, source_id, target_index=20)
+        _cp_seed_third(db_path, book_id, 20, source_id, target_index=25)
+        _cp_seed_third(db_path, book_id, 25, source_id, target_index=30)
+    return db_path, book_id, AggregateProcessor(db_path)
+
+
+def test_cross_position_recovery_preview_is_read_only_and_requires_two_sources(tmp_path):
+    from app.services.cross_position_locator import preview_cross_position_recovery
+
+    db_path, book_id, _processor = _cp_recover_fixture(tmp_path)
+
+    before = _db_and_library_digest(db_path)
+    preview = preview_cross_position_recovery(db_path, book_id, window=10)
+    after = _db_and_library_digest(db_path)
+
+    assert preview["readOnly"] is True
+    assert before == after
+    assert preview["summary"]["eligibleCount"] == 1
+    assert preview["summary"]["remainingEligibleCount"] == 0
+    assert len(preview["eligibleItems"]) == 1
+    item = preview["eligibleItems"][0]
+    assert item["targetIndex"] == 25
+    assert item["supportingSourceCount"] == 2
+    assert len(item["beforeHash"]) == 64
+    assert len(item["afterHash"]) == 64
+    assert "selectedContent" not in item
+    assert {entry["targetIndex"] for entry in preview["ineligibleItems"]} == {20, 30}
+    reasons = {
+        reason
+        for entry in preview["ineligibleItems"]
+        for reason in entry["reasons"]
+    }
+    assert "neighbor_support_missing" in reasons
+
+
+def test_cross_position_recovery_rejects_single_source_and_disagreeing_sources(
+    tmp_path,
+):
+    from app.services.cross_position_locator import preview_cross_position_recovery
+
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    db_path, book_id, _processor = _cp_recover_fixture(
+        single_dir, third_party=("third_a",), book_id="cp-single"
+    )
+
+    single = preview_cross_position_recovery(db_path, book_id, window=10)
+
+    assert single["summary"]["eligibleCount"] == 0
+    single_reasons = {
+        reason
+        for entry in single["ineligibleItems"]
+        for reason in entry["reasons"]
+    }
+    assert "single_source_only" in single_reasons
+
+    disagree_dir = tmp_path / "disagree"
+    disagree_dir.mkdir()
+    db_path2, book_id2, _processor2 = _cp_recover_fixture(
+        disagree_dir, book_id="cp-disagree"
+    )
+    different = _repeat_to(
+        _cp_preview(25) + "截然不同的另一段情节" * 40,
+        len(_cp_candidate(25)),
+    )
+    _cp_seed_third(
+        db_path2, book_id2, 20, "third_b", target_index=25, content=different
+    )
+
+    disagree = preview_cross_position_recovery(db_path2, book_id2, window=10)
+
+    assert disagree["summary"]["eligibleCount"] == 0
+    disagree_reasons = {
+        reason
+        for entry in disagree["ineligibleItems"]
+        for reason in entry["reasons"]
+    }
+    assert "no_cross_source_pair" in disagree_reasons
+
+
+def test_cross_position_recovery_preview_caps_batch_at_ten(tmp_path):
+    from app.services.cross_position_locator import preview_cross_position_recovery
+
+    db_path = _setup_db(tmp_path, ai_enabled=False)
+    book_id = "cp-batch"
+    _cp_seed_book(db_path, book_id, third_party=("third_a", "third_b"))
+    for index in range(10, 41):
+        _cp_seed_task(db_path, book_id, index, word_count=270)
+        _cp_seed_official(db_path, book_id, index)
+    for target in range(15, 37):
+        for source_id in ("third_a", "third_b"):
+            _cp_seed_third(
+                db_path, book_id, target - 5, source_id, target_index=target
+            )
+
+    preview = preview_cross_position_recovery(db_path, book_id, window=10)
+
+    assert preview["summary"]["eligibleCount"] >= 12
+    assert len(preview["eligibleItems"]) == 10
+    assert preview["summary"]["remainingEligibleCount"] == (
+        preview["summary"]["eligibleCount"] - 10
+    )
+    assert any(
+        warning["code"] == "batch_truncated" for warning in preview["warnings"]
+    )
+
+
+def test_cross_position_recovery_apply_and_rollback_roundtrip(tmp_path):
+    import json
+
+    from app.services.cross_position_locator import (
+        OP_TYPE_RECOVERY,
+        OP_TYPE_RECOVERY_ROLLBACK,
+        apply_cross_position_recovery,
+        rollback_cross_position_batch,
+    )
+
+    db_path, book_id, processor = _cp_recover_fixture(tmp_path)
+    target_chapter = f"{book_id}:ch25"
+    old_chapter = f"{book_id}:ch20"
+
+    result = apply_cross_position_recovery(
+        processor, book_id, target_indexes=[25]
+    )
+
+    assert result["appliedCount"] == 1
+    assert result["skippedCount"] == 0
+    batch_id = result["batchId"]
+    assert batch_id.startswith("cpr-")
+    applied = result["applied"][0]
+    assert applied["targetIndex"] == 25
+    assert applied["contentFilePath"]
+    target_file = Path(applied["contentFilePath"])
+    assert target_file.is_file()
+
+    with sqlite3.connect(db_path) as conn:
+        target_row = conn.execute(
+            """
+            SELECT status, preview_only, content_length, manual_supplement,
+                   fallback_source_id, content_file_path, source_chapter_id
+            FROM aggregate_chapter_tasks WHERE chapter_id = ?
+            """,
+            (target_chapter,),
+        ).fetchone()
+        old_row = conn.execute(
+            """
+            SELECT status, content_length, content_file_path
+            FROM aggregate_chapter_tasks WHERE chapter_id = ?
+            """,
+            (old_chapter,),
+        ).fetchone()
+        logs = conn.execute(
+            """
+            SELECT operation_type FROM aggregate_operation_logs
+            WHERE aggregate_book_id = ? ORDER BY id
+            """,
+            (book_id,),
+        ).fetchall()
+    assert target_row[0] == "fallback"
+    assert target_row[1] == 0
+    assert target_row[2] > 0
+    assert target_row[3] == 0
+    assert target_row[4]
+    assert target_row[5] == applied["contentFilePath"]
+    assert target_row[6] == "official_src:src-25"
+    assert old_row == ("pending", 0, "")
+    assert [row[0] for row in logs] == [OP_TYPE_RECOVERY]
+    index_path = processor._shared_book_storage().chapter_index_path(
+        book_name="跨位书", author="作者"
+    )
+    index_payload = json.loads(index_path.read_text(encoding="utf-8"))
+    assert any(
+        int(item.get("index") or 0) == 25 for item in index_payload["chapters"]
+    )
+
+    rollback = rollback_cross_position_batch(processor, book_id, batch_id)
+
+    assert rollback["restoredCount"] == 1
+    assert rollback["alreadyRolledBack"] is False
+    with sqlite3.connect(db_path) as conn:
+        restored = conn.execute(
+            """
+            SELECT status, preview_only, content_length, content_file_path,
+                   fallback_source_id
+            FROM aggregate_chapter_tasks WHERE chapter_id = ?
+            """,
+            (target_chapter,),
+        ).fetchone()
+        logs = conn.execute(
+            """
+            SELECT operation_type FROM aggregate_operation_logs
+            WHERE aggregate_book_id = ? ORDER BY id
+            """,
+            (book_id,),
+        ).fetchall()
+    assert restored == ("pending", 0, 0, "", "")
+    assert target_file.exists() is False
+    assert [row[0] for row in logs] == [OP_TYPE_RECOVERY, OP_TYPE_RECOVERY_ROLLBACK]
+    index_payload = json.loads(index_path.read_text(encoding="utf-8"))
+    assert not any(
+        int(item.get("index") or 0) == 25 for item in index_payload["chapters"]
+    )
+
+    again = rollback_cross_position_batch(processor, book_id, batch_id)
+
+    assert again["alreadyRolledBack"] is True
+    assert again["restoredCount"] == 0
+
+    with pytest.raises(LookupError) as missing:
+        rollback_cross_position_batch(processor, book_id, "missing-batch")
+    assert str(missing.value) == "batch_not_found"
+
+
+def test_cross_position_recovery_apply_rejects_hash_mismatch_and_limits(tmp_path):
+    from app.services.cross_position_locator import (
+        MAX_RECOVERY_BATCH_SIZE,
+        apply_cross_position_recovery,
+        preview_cross_position_recovery,
+    )
+
+    db_path, book_id, processor = _cp_recover_fixture(tmp_path)
+    preview = preview_cross_position_recovery(db_path, book_id, window=10)
+    item = preview["eligibleItems"][0]
+
+    with pytest.raises(ValueError) as empty_exc:
+        apply_cross_position_recovery(processor, book_id, target_indexes=[])
+    assert str(empty_exc.value) == "empty_target_indexes"
+
+    with pytest.raises(ValueError) as limit_exc:
+        apply_cross_position_recovery(
+            processor,
+            book_id,
+            target_indexes=list(range(1, MAX_RECOVERY_BATCH_SIZE + 2)),
+        )
+    assert str(limit_exc.value) == "batch_size_exceeds_limit"
+
+    mismatch = apply_cross_position_recovery(
+        processor,
+        book_id,
+        target_indexes=[25],
+        expected_hashes={
+            str(item["targetIndex"]): {
+                "beforeHash": "0" * 64,
+                "afterHash": item["afterHash"],
+            }
+        },
+    )
+
+    assert mismatch["appliedCount"] == 0
+    assert mismatch["batchId"] == ""
+    assert mismatch["skipped"][0]["reason"] == "hash_mismatch"
+    with sqlite3.connect(db_path) as conn:
+        log_count = conn.execute(
+            "SELECT COUNT(*) FROM aggregate_operation_logs WHERE aggregate_book_id = ?",
+            (book_id,),
+        ).fetchone()[0]
+    assert log_count == 0
+
+
+@pytest.mark.asyncio
+async def test_cross_position_recovery_routes(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    import app.api.console as console
+    import app.config as app_config
+
+    db_path, book_id, _processor = _cp_recover_fixture(tmp_path)
+    monkeypatch.setattr(app_config, "DB_PATH", db_path)
+    monkeypatch.setattr(
+        console.auth_service,
+        "require_admin",
+        lambda request: SimpleNamespace(user_id="admin-1", role="admin"),
+    )
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        console.audit_service, "record", lambda **kwargs: recorded.append(kwargs)
+    )
+
+    class _Request:
+        def __init__(self, payload):
+            self._payload = payload
+
+        async def json(self):
+            return self._payload
+
+    preview = console.preview_library_book_cross_position_recovery(
+        object(), book_id, window=10, maxBatchSize=10
+    )
+    assert preview["summary"]["eligibleCount"] == 1
+
+    applied = await console.apply_library_book_cross_position_recovery(
+        _Request({"targetIndexes": [25], "window": 10}), book_id
+    )
+    assert applied["appliedCount"] == 1
+    assert recorded[-1]["action"] == "library_book.cross_position_recovery.apply"
+
+    rolled = await console.rollback_library_book_cross_position_recovery(
+        _Request({"batchId": applied["batchId"]}), book_id
+    )
+    assert rolled["restoredCount"] == 1
+    assert (
+        recorded[-1]["action"]
+        == "library_book.cross_position_recovery.rollback"
+    )
+
+    with pytest.raises(HTTPException) as missing:
+        console.preview_library_book_cross_position_recovery(
+            object(), "missing-book", window=10, maxBatchSize=10
+        )
+    assert missing.value.status_code == 404
+
+    with pytest.raises(HTTPException) as empty:
+        await console.apply_library_book_cross_position_recovery(
+            _Request({"targetIndexes": []}), book_id
+        )
+    assert empty.value.status_code == 400
+
+    with pytest.raises(HTTPException) as over:
+        await console.apply_library_book_cross_position_recovery(
+            _Request({"targetIndexes": list(range(1, 12))}), book_id
+        )
+    assert over.value.status_code == 400
+
+    with pytest.raises(HTTPException) as missing_batch:
+        await console.rollback_library_book_cross_position_recovery(
+            _Request({"batchId": "missing-batch"}), book_id
+        )
+    assert missing_batch.value.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 · source families, clique consensus, word-count diagnostics, caches
+# ---------------------------------------------------------------------------
+
+
+def test_source_family_deduplicates_assets_and_keeps_complete_version():
+    from app.services.source_family import deduplicate_candidate_assets
+
+    base = "第一段正文内容。\n\n第二段正文内容。\n\n第三段正文内容。"
+    repeated = [
+        {
+            "source_id": "src_a",
+            "source_book_id": "a:1",
+            "source_chapter_id": "a:ch1",
+            "content": base,
+            "capturedAt": "2026-01-01T00:00:00+00:00",
+        },
+        {
+            "source_id": "src_a",
+            "source_book_id": "a:1",
+            "source_chapter_id": "a:ch1",
+            "content": base,
+            "capturedAt": "2026-01-03T00:00:00+00:00",
+        },
+    ]
+
+    assets, meta = deduplicate_candidate_assets(repeated)
+
+    assert len(assets) == 1
+    assert meta["duplicateRemoved"] == 1
+    assert meta["versionConflicts"] == []
+
+    truncated = [
+        {
+            "source_id": "src_a",
+            "source_book_id": "a:1",
+            "source_chapter_id": "a:ch1",
+            "content": base,
+            "capturedAt": "2026-01-01T00:00:00+00:00",
+        },
+        {
+            "source_id": "src_a",
+            "source_book_id": "a:1",
+            "source_chapter_id": "a:ch1",
+            "content": base[:12],
+            "capturedAt": "2026-01-05T00:00:00+00:00",
+        },
+    ]
+
+    kept, conflict_meta = deduplicate_candidate_assets(truncated)
+
+    assert len(kept) == 1
+    assert kept[0]["content"] == base
+    assert conflict_meta["versionConflicts"]
+
+
+def test_family_policy_rejects_mirror_pair_with_one_outlier():
+    from app.services.source_family import evaluate_clique_consensus
+
+    base = "冬日阴云，寒风阵阵。\n\n中年人即答，告诉他欢迎进厂。\n\n而季觉的神情顿时一言难尽起来。"
+    different = "完全不同的另一段情节。\n\n与前面正文毫无重合。\n\n也与后面正文毫无重合。"
+    result = evaluate_clique_consensus(
+        [
+            {"source_id": "mirror_a", "content": base},
+            {"source_id": "mirror_b", "content": base},
+            {"source_id": "peer_c", "content": base},
+            {"source_id": "peer_d", "content": different},
+        ],
+        require_unanimous=True,
+        family_overrides={"mirror_a": "mirror", "mirror_b": "mirror"},
+        similarity_fn=lambda left, right: 1.0 if left == right else 0.2,
+    )
+
+    assert result["independentFamilyCount"] == 3
+    assert result["collapsedMirrorCount"] == 1
+    assert result["cliqueStatus"] == "unique"
+    assert result["cliqueSize"] == 2
+    assert result["stable"] is False
+    assert result["selected"] is None
+    assert result["rejectedReason"] == "no_unanimous_clique"
+
+
+def test_family_policy_rejects_chain_similarity():
+    from app.services.source_family import evaluate_clique_consensus
+
+    bodies = {"chain_a": "AAA", "chain_b": "BBB", "chain_c": "CCC"}
+    close = {
+        frozenset(("chain_a", "chain_b")),
+        frozenset(("chain_b", "chain_c")),
+    }
+
+    def similarity(left: str, right: str) -> float:
+        pair = frozenset(
+            (
+                next(key for key, value in bodies.items() if value == left),
+                next(key for key, value in bodies.items() if value == right),
+            )
+        )
+        return 0.95 if pair in close else 0.2
+
+    result = evaluate_clique_consensus(
+        [{"source_id": key, "content": value} for key, value in bodies.items()],
+        require_unanimous=False,
+        similarity_fn=similarity,
+    )
+
+    assert result["cliqueStatus"] == "tied_max_cliques"
+    assert result["stable"] is False
+    assert result["selected"] is None
+    assert result["conservativeReviewRecommended"] is True
+
+
+def test_family_policy_rejects_two_vs_two_split():
+    from app.services.source_family import evaluate_clique_consensus
+
+    result = evaluate_clique_consensus(
+        [
+            {"source_id": "split_a", "content": "AA"},
+            {"source_id": "split_b", "content": "AA"},
+            {"source_id": "split_c", "content": "CC"},
+            {"source_id": "split_d", "content": "CC"},
+        ],
+        require_unanimous=False,
+        similarity_fn=lambda left, right: 0.9 if left == right else 0.2,
+    )
+
+    assert result["cliqueStatus"] == "tied_max_cliques"
+    assert result["stable"] is False
+    assert result["selected"] is None
+    assert len(result["maxCliques"]) == 2
+
+
+def test_family_policy_rejects_more_than_twelve_families():
+    from app.services.source_family import (
+        MAX_EXACT_CLIQUE_FAMILIES,
+        evaluate_clique_consensus,
+    )
+
+    candidates = [
+        {"source_id": f"family_{index:02d}", "content": "同一段完整正文内容。" * 6}
+        for index in range(MAX_EXACT_CLIQUE_FAMILIES + 1)
+    ]
+
+    result = evaluate_clique_consensus(
+        candidates,
+        require_unanimous=False,
+        similarity_fn=lambda left, right: 0.95,
+    )
+
+    assert result["cliqueStatus"] == "exceeds_clique_search_limit"
+    assert result["stable"] is False
+    assert result["selected"] is None
+    assert result["conservativeReviewRecommended"] is True
+
+
+def test_line_consensus_excludes_suspected_correlated_sources():
+    paragraphs = [
+        "季觉站在厂区门前，抬头看着斑驳的招牌。",
+        "中年人从门内走出来，热情地招呼他进厂。",
+        "两人并肩走上楼梯，讨论着生产线的改造方案。",
+        "窗外寒风阵阵，屋内的讨论却越来越热烈。",
+    ]
+    selected = "\n\n".join(paragraphs)
+    mirror = selected
+    peer = "\n\n".join(
+        [
+            paragraphs[0],
+            paragraphs[1],
+            paragraphs[2],
+            paragraphs[3],
+        ]
+    )
+
+    cleaned, audit = purify_by_line_consensus(
+        selected,
+        [
+            {"source_id": "peer_a", "content": mirror},
+            {"source_id": "peer_b", "content": peer},
+        ],
+        selected_source_id="peer_a",
+        suspected_correlated_sources={"peer_b"},
+    )
+
+    assert cleaned == selected
+    assert audit["excludedCorrelatedSourceIds"] == ["peer_b"]
+    assert audit["removalPolicy"] == "strict_three_source_anchor_bounded_unique"
+    assert audit["removedCount"] == 0
+    assert audit["reason"] == "insufficient_sources"
+
+
+def test_cross_position_recovery_requires_independent_families(tmp_path):
+    from app.services.cross_position_locator import preview_cross_position_recovery
+
+    db_path, book_id, _processor = _cp_recover_fixture(tmp_path)
+
+    preview = preview_cross_position_recovery(
+        db_path,
+        book_id,
+        window=10,
+        family_overrides={"third_a": "mirror", "third_b": "mirror"},
+    )
+
+    assert preview["summary"]["eligibleCount"] == 0
+    reasons = {
+        reason
+        for entry in preview["ineligibleItems"]
+        for reason in entry["reasons"]
+    }
+    assert "insufficient_independent_families" in reasons
+
+
+def test_cross_position_recovery_reports_family_diagnostics(tmp_path):
+    from app.services.cross_position_locator import preview_cross_position_recovery
+
+    db_path, book_id, _processor = _cp_recover_fixture(tmp_path)
+
+    preview = preview_cross_position_recovery(db_path, book_id, window=10)
+
+    assert preview["summary"]["eligibleCount"] == 1
+    item = preview["eligibleItems"][0]
+    assert item["independentFamilyCount"] == 2
+    assert item["selectedFamilyId"]
+    assert all(peer["familyId"] for peer in item["supportingSources"])
+    assert all(
+        peer["reverseSimilarity"] > 0 for peer in item["supportingSources"]
+    )
+
+
+def test_diff_legacy_vs_family_policy_lists_hold_items():
+    from app.services.source_family import diff_legacy_vs_family_policy
+
+    base = "同一段完整正文内容。" * 8
+    diff = diff_legacy_vs_family_policy(
+        [
+            {"source_id": "mirror_a", "content": base},
+            {"source_id": "mirror_b", "content": base},
+        ],
+        legacy_selected_source_id="mirror_a",
+        family_overrides={"mirror_a": "mirror", "mirror_b": "mirror"},
+    )
+
+    assert diff["legacyAcceptedSourceId"] == "mirror_a"
+    assert diff["familyStable"] is False
+    assert diff["verdict"] == "legacy_accepted_family_holds"
+    assert diff["changed"] is True
+
+
+def test_local_decide_requires_official_preview_when_only_word_count_exists():
+    from app.services.local_aggregator import LocalAggregator, LocalChapterManifest
+
+    aggregator = LocalAggregator(processor=SimpleNamespace())
+    official = LocalChapterManifest(
+        aggregate_book_id="local-book",
+        target_chapter_id="local-chapter",
+        chapter_index=1,
+        target_title="第1章",
+        primary_source_id="official_src",
+        official_word_count=1000,
+    )
+
+    cold = aggregator.decide(official, primary_is_official=True)
+    assert (cold.action, cold.reason) == ("wait", "official_preview_missing")
+
+    published = LocalChapterManifest(
+        aggregate_book_id="local-book",
+        target_chapter_id="local-chapter",
+        chapter_index=1,
+        target_title="第1章",
+        primary_source_id="official_src",
+        official_word_count=1000,
+        current_published_hash="a" * 64,
+        current_preview_only=False,
+    )
+    keep = aggregator.decide(published, primary_is_official=True)
+    assert (keep.action, keep.reason) == ("keep_existing", "preserve_existing_full")
+
+    third_party = LocalChapterManifest(
+        aggregate_book_id="local-book",
+        target_chapter_id="local-chapter",
+        chapter_index=1,
+        target_title="第1章",
+        primary_source_id="third_party",
+        official_word_count=1000,
+    )
+    fallback = aggregator.decide(third_party, primary_is_official=False)
+    assert fallback.reason != "official_preview_missing"
+
+
+def test_classify_source_content_word_count_boundary_and_diagnostics():
+    from app.services.aggregate_alignment import classify_source_content
+
+    official = 4150
+    shorter = "字" * 4069
+    boundary = "字" * 4070
+
+    preview = classify_source_content(
+        shorter, source_id="candidate", source_word_count=official
+    )
+    full = classify_source_content(
+        boundary, source_id="candidate", source_word_count=official
+    )
+
+    assert preview["classification"] == "preview"
+    assert preview["reason"] == "visible_content_shorter_than_source_word_count"
+    diagnostics = preview["wordCountDiagnostics"]
+    assert diagnostics["rawLength"] == 4069
+    assert diagnostics["cleanLength"] == 4069
+    assert diagnostics["officialWordCount"] == official
+    assert diagnostics["ratioToOfficial"] == round(4069 / official, 4)
+    assert full["classification"] == "full"
+    assert full["wordCountDiagnostics"]["cleanLength"] == 4070
+
+
+def test_classify_source_content_blocks_pagination_truncation_and_paid():
+    from app.services.aggregate_alignment import classify_source_content
+
+    body = "字" * 5000
+
+    cases = [
+        ({"repeatPageLoop": True}, "repeat_page_loop"),
+        ({"explicitTruncated": True}, "explicit_truncation"),
+        ({"paginationClosed": False}, "incomplete_pagination"),
+    ]
+    for extra, reason in cases:
+        result = classify_source_content(
+            body, source_id="candidate", source_word_count=5000, extra=extra
+        )
+        assert result["classification"] == "preview"
+        assert result["reason"] == reason
+        assert result["wordCountDiagnostics"]["rejectGate"] == reason
+
+    paid = classify_source_content(
+        body,
+        source_id="candidate",
+        source_word_count=5000,
+        is_paid=True,
+    )
+    assert paid["classification"] == "preview"
+    assert paid["reason"] == "explicit_preview_signal"
+    assert paid["wordCountDiagnostics"]["isPaidOrVip"] is True
+
+
+def test_alignment_results_are_deterministic_for_locked_samples():
+    from app.services import aggregate_alignment as alignment
+
+    sentences = [f"第{index}道工序完成后，记录员把编号{index}写进当天的生产日志。" for index in range(1, 13)]
+    ordered = "".join(sentences)
+    scrambled = "".join(sentences[:4] + sentences[8:12] + sentences[4:8])
+    split = "\n\n".join(sentences)
+    samples = [
+        ("normal", ordered, ordered),
+        ("scrambled", ordered, scrambled),
+        ("same_head", ordered, ordered[: len(ordered) // 2] + "另一段结尾。" * 20),
+        ("split", ordered, split),
+        ("repeat", ordered, ordered + ordered),
+    ]
+
+    for name, left, right in samples:
+        first_score = alignment.cross_source_content_similarity(left, right)
+        second_score = alignment.cross_source_content_similarity(left, right)
+        assert first_score == second_score, name
+
+        first_audit = alignment.analyze_sentence_order_consensus(
+            [
+                {"source_id": "left", "content": left},
+                {"source_id": "right", "content": right},
+            ]
+        )
+        second_audit = alignment.analyze_sentence_order_consensus(
+            [
+                {"source_id": "left", "content": left},
+                {"source_id": "right", "content": right},
+            ]
+        )
+        assert first_audit == second_audit, name
+
+
+def test_alignment_cache_is_directional_and_bounded():
+    from app.services import aggregate_alignment as alignment
+
+    alignment.clear_alignment_caches()
+    left = "季觉站在厂区门前，抬头看着斑驳的招牌。" * 20
+    right = "季觉站在厂区门前，抬头看着斑驳的招牌。" * 18 + "另一段结尾。" * 10
+
+    before = alignment.alignment_cache_stats()
+    assert before["similarityEntries"] == 0
+
+    forward = alignment.cross_source_content_similarity(left, right)
+    after_forward = alignment.alignment_cache_stats()
+    assert after_forward["similarityEntries"] >= 1
+
+    ignored = alignment.cross_source_content_similarity(left, right)
+    after_hit = alignment.alignment_cache_stats()
+    assert ignored == forward
+    assert after_hit["similarityEntries"] == after_forward["similarityEntries"]
+
+    backward = alignment.cross_source_content_similarity(right, left)
+    after_backward = alignment.alignment_cache_stats()
+    # The cache is keyed directionally: swapping the arguments is a miss even
+    # when a symmetric input happens to produce the same score.
+    assert after_backward["similarityEntries"] > after_hit["similarityEntries"]
+    assert backward >= 0.0
+
+    for index in range(alignment.ALIGNMENT_CACHE_LIMIT + 40):
+        alignment.cross_source_content_similarity(
+            f"{index}-{left}", f"{index}-{right}"
+        )
+    bounded = alignment.alignment_cache_stats()
+    assert bounded["similarityEntries"] <= alignment.ALIGNMENT_CACHE_LIMIT
+
+
+def test_eight_candidates_reuse_pair_cache(monkeypatch):
+    from app.services import aggregate_alignment as alignment
+    from app.services.source_family import evaluate_clique_consensus
+
+    bodies = [
+        f"第{index}章候选正文，内容足够长以避免被当作片段。"
+        for index in range(8)
+    ]
+    calls = {"count": 0}
+    original = alignment._compare_sentence_order
+
+    def counting_compare(left, right):
+        calls["count"] += 1
+        return original(left, right)
+
+    monkeypatch.setattr(alignment, "_compare_sentence_order", counting_compare)
+
+    pair_cache: dict = {}
+    order_cache: dict = {}
+    evaluate_clique_consensus(
+        [{"source_id": f"cand_{index}", "content": body} for index, body in enumerate(bodies)],
+        require_unanimous=False,
+        similarity_fn=lambda left, right: 0.95,
+        pair_cache=pair_cache,
+        order_cache=order_cache,
+    )
+    first_round = calls["count"]
+    assert first_round <= 28
+
+    evaluate_clique_consensus(
+        [{"source_id": f"cand_{index}", "content": body} for index, body in enumerate(bodies)],
+        require_unanimous=False,
+        similarity_fn=lambda left, right: 0.95,
+        pair_cache=pair_cache,
+        order_cache=order_cache,
+    )
+    assert calls["count"] == first_round
+
+
+def test_sentence_pruning_keeps_identical_verdict_and_saves_time(monkeypatch):
+    import random
+    import time
+    from difflib import SequenceMatcher
+
+    from app.services import aggregate_alignment as alignment
+
+    rng = random.Random(42)
+
+    def _sentence(length: int = 25) -> str:
+        return "".join(chr(rng.randrange(19968, 20500)) for _ in range(length))
+
+    left = [_sentence() for _ in range(200)]
+    right: list[str] = []
+    for index, sentence in enumerate(left):
+        if index % 10:
+            right.append(_sentence())
+            continue
+        # Every tenth sentence is a one-character variant of a reference
+        # sentence, so the exact-match path cannot hide it and the pruning
+        # bound stays above the threshold.
+        replacement = _sentence(1)
+        while replacement == sentence[12]:
+            replacement = _sentence(1)
+        right.append(sentence[:12] + replacement + sentence[13:])
+
+    original = alignment._sentence_similarity
+
+    def _unpruned(left_text: str, right_text: str, *, min_threshold: float = 0.0) -> float:
+        if not left_text or not right_text:
+            return 0.0
+        shorter, longer = sorted((len(left_text), len(right_text)))
+        if shorter * 3 < longer * 2:
+            return 0.0
+        return SequenceMatcher(None, left_text, right_text, autojunk=False).ratio()
+
+    def _timed() -> tuple[dict, float]:
+        fastest = float("inf")
+        result: dict = {}
+        for _ in range(3):
+            started = time.perf_counter()
+            result = alignment._compare_sentence_order(left, right)
+            fastest = min(fastest, time.perf_counter() - started)
+        return result, fastest
+
+    monkeypatch.setattr(alignment, "_sentence_similarity", _unpruned)
+    baseline_result, baseline_time = _timed()
+    monkeypatch.setattr(alignment, "_sentence_similarity", original)
+    pruned_result, pruned_time = _timed()
+
+    assert pruned_result == baseline_result
+    assert pruned_time <= baseline_time * 0.80, (
+        f"pruned={pruned_time:.6f}s unpruned={baseline_time:.6f}s"
+    )
+
+
+def test_detect_suspected_correlations_flags_shared_insertion():
+    from app.services.source_family import detect_suspected_correlations
+
+    baseline = "第一段正常正文内容。\n\n第二段正常正文内容。\n\n第三段正常正文内容。"
+    insertion_one = "请记住本站域名 www.mirror-one.com，最新章节这里最快更新！"
+    insertion_two = "记住本站域名 www.mirror-one.com，无弹窗手机阅读体验最好！"
+    snapshots = {
+        "site_a": {
+            "ch1": baseline + "\n\n" + insertion_one,
+            "ch2": baseline + "\n\n" + insertion_two,
+        },
+        "site_b": {
+            "ch1": baseline + "\n\n" + insertion_one,
+            "ch2": baseline + "\n\n" + insertion_two,
+        },
+        "site_c": {"ch1": baseline, "ch2": baseline},
+        "site_d": {"ch1": baseline, "ch2": baseline},
+    }
+
+    report = detect_suspected_correlations(snapshots)
+
+    assert report["suspectedPairs"] == [
+        {"sources": ["site_a", "site_b"], "chapterCount": 2}
+    ]
+    assert report["suspectedSourceIds"] == ["site_a", "site_b"]
+    assert report["minSharedChapters"] == 2
+    assert report["evidence"]
+    assert all(item["signal"] == "shared_insertion" for item in report["evidence"])
+
+
+
+def test_detect_suspected_correlations_flags_shared_rare_typo(tmp_path):
+    from app.services.cross_position_locator import preview_cross_position_recovery
+    from app.services.source_family import detect_suspected_correlations
+
+    baseline = "第一段正常正文内容。\n\n第二段正常正文内容。\n\n第三段正常正文内容。"
+    typo = "他把手里的包放在桌角，顺手拧开了那盏旧台灯。"
+    snapshots = {
+        "third_a": {
+            "ch1": baseline + "\n\n" + typo,
+            "ch2": baseline + "\n\n" + typo,
+        },
+        "third_b": {
+            "ch1": baseline + "\n\n" + typo,
+            "ch2": baseline + "\n\n" + typo,
+        },
+        "third_c": {"ch1": baseline, "ch2": baseline},
+        "third_d": {"ch1": baseline, "ch2": baseline},
+    }
+
+    report = detect_suspected_correlations(snapshots)
+
+    assert report["suspectedPairs"] == [
+        {"sources": ["third_a", "third_b"], "chapterCount": 2}
+    ]
+    assert report["suspectedSourceIds"] == ["third_a", "third_b"]
+    assert report["evidence"]
+    assert all(item["signal"] == "shared_rare_fragment" for item in report["evidence"])
+
+    # Ordinary prose that merely repeats across a paragraph boundary must not
+    # be reported: every candidate n-gram has to survive the paragraph-level
+    # control check.
+    clean = {
+        source_id: {
+            "ch1": baseline + "\n\n第四段正常正文内容。\n\n第五段正常正文内容。",
+            "ch2": baseline + "\n\n第六段正常正文内容。\n\n第七段正常正文内容。",
+        }
+        for source_id in ("third_a", "third_b", "third_c", "third_d")
+    }
+    assert detect_suspected_correlations(clean)["suspectedPairs"] == []
+
+    db_path, book_id, _processor = _cp_recover_fixture(tmp_path)
+    baseline_preview = preview_cross_position_recovery(db_path, book_id, window=10)
+    assert baseline_preview["summary"]["eligibleCount"] == 1
+
+    blocked = preview_cross_position_recovery(
+        db_path,
+        book_id,
+        window=10,
+        suspected_correlated_sources={"third_b"},
+    )
+    assert blocked["summary"]["eligibleCount"] == 0
+    blocked_reasons = {
+        reason for entry in blocked["ineligibleItems"] for reason in entry["reasons"]
+    }
+    assert "suspected_correlated_source" in blocked_reasons
+    assert "single_source_only" in blocked_reasons
+
+    all_blocked = preview_cross_position_recovery(
+        db_path,
+        book_id,
+        window=10,
+        suspected_correlated_sources=set(report["suspectedSourceIds"]),
+    )
+    assert all_blocked["summary"]["eligibleCount"] == 0
+    assert all_blocked["ineligibleItems"]
+    assert all(
+        "suspected_correlated_source" in entry["reasons"]
+        for entry in all_blocked["ineligibleItems"]
+        if entry.get("targetIndex") in {20, 25, 30}
+    )
+

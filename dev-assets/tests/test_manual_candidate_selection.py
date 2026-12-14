@@ -345,3 +345,296 @@ async def test_apply_rejects_unknown_source(environment):
             "unknown_src",
             environment["short_ch_id"],
         )
+
+# ── local-only manual candidates (0.5.0 / phase 3.2) ────────────────────────
+
+def _hash_text(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _seed_manual_version(
+    environment,
+    *,
+    source_id: str,
+    source_chapter_id: str,
+    content: str,
+    is_complete: bool = True,
+    bind_target: bool = True,
+) -> dict[str, Any]:
+    db_path = environment["db_path"]
+    digest = _hash_text(content)
+    version_id = _hash_text(f"{BOOK_ID}|{source_id}|{source_chapter_id}|{digest}")[:32]
+    source_book_id = f"{source_id}:book"
+    path = db_path.parent / "versions" / f"{source_id}_{version_id}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO source_chapter_versions
+               (version_id, aggregate_book_id, source_id, source_book_id, source_chapter_id,
+                raw_content_hash, clean_content_hash, content_path, parser_version,
+                pagination_end_reason, is_complete, quality_flag, content_length,
+                first_seen_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual-test', 'complete', ?, ?, ?,
+                       datetime('now'), datetime('now'))""",
+            (
+                version_id,
+                BOOK_ID,
+                source_id,
+                source_book_id,
+                source_chapter_id,
+                digest,
+                digest,
+                str(path),
+                1 if is_complete else 0,
+                "ok" if is_complete else "preview",
+                len(content),
+            ),
+        )
+        if bind_target:
+            conn.execute(
+                """INSERT OR REPLACE INTO target_chapter_bindings
+                   (aggregate_book_id, target_chapter_id, source_id, source_book_id,
+                    source_chapter_id, source_version_id, anchor_version, match_basis,
+                    confidence, policy_version, pending_generation, processed_generation,
+                    status, reject_reason, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, '', 'manual_test', 1.0,
+                           'local-aggregation-v1', 1, 0, 'bound', '', datetime('now'))""",
+                (
+                    BOOK_ID,
+                    environment["chapter"]["chapterId"],
+                    source_id,
+                    source_book_id,
+                    source_chapter_id,
+                    version_id,
+                ),
+            )
+        conn.commit()
+    return {"versionId": version_id, "contentHash": digest, "path": path}
+
+
+class _ExplodingCatalog:
+    async def toc(self, book_id: str):
+        raise AssertionError("local-only manual candidates must not load a catalog")
+
+    async def chapter(self, chapter_id: str):
+        raise AssertionError("local-only manual candidates must not fetch chapters")
+
+    async def book_detail(self, book_id: str):
+        raise AssertionError("local-only manual candidates must not load book detail")
+
+
+@pytest.mark.asyncio
+async def test_local_scan_reads_captured_versions_and_snapshots(environment, monkeypatch):
+    processor = environment["processor"]
+    _seed_manual_version(
+        environment,
+        source_id=GOOD_SRC,
+        source_chapter_id=environment["good_ch_id"],
+        content=GOOD_BODY,
+    )
+    processor._save_source_snapshot(
+        aggregate_book_id=BOOK_ID,
+        chapter_index=2,
+        source_id=SHORT_SRC,
+        source_book_id=f"{SHORT_SRC}:https://short.example/book",
+        source_chapter_id=environment["short_ch_id"],
+        title="第2章",
+        raw_content=SHORT_BODY,
+        classification="preview",
+    )
+
+    async def _boom(_book_id, _payload, **_kwargs):
+        raise AssertionError("local-only scan must not discover sources")
+
+    monkeypatch.setattr(processor, "_ensure_candidate_sources_for_book", _boom)
+
+    scan = await processor.scan_manual_candidates(
+        _ExplodingCatalog(), environment["chapter"], local_only=True
+    )
+
+    assert scan["localOnly"] is True
+    assert scan["sourceErrors"] == []
+    by_source = {item["sourceId"]: item for item in scan["items"]}
+    assert set(by_source) == {GOOD_SRC, SHORT_SRC}
+
+    good = by_source[GOOD_SRC]
+    assert good["sourceOrigin"] == "local_version"
+    assert good["sourceVersionId"]
+    assert good["contentHash"] == _hash_text(GOOD_BODY)
+    assert good["classification"] == "full"
+    assert good["wordCount"]["passed"] is True
+    assert good["autoAcceptable"] is True
+
+    short = by_source[SHORT_SRC]
+    assert short["sourceOrigin"] == "local_snapshot"
+    assert short["sourceVersionId"] == ""
+    assert short["contentHash"] == _hash_text(SHORT_BODY)
+    assert short["classification"] == "preview"
+    assert short["wordCount"]["passed"] is False
+    assert short["autoAcceptable"] is False
+
+
+@pytest.mark.asyncio
+async def test_local_apply_writes_manual_fallback_and_records_hash(
+    environment, monkeypatch
+):
+    processor = environment["processor"]
+    seeded = _seed_manual_version(
+        environment,
+        source_id=GOOD_SRC,
+        source_chapter_id=environment["good_ch_id"],
+        content=GOOD_BODY,
+    )
+
+    async def _boom(_book_id, _payload, **_kwargs):
+        raise AssertionError("local-only apply must not discover sources")
+
+    monkeypatch.setattr(processor, "_ensure_candidate_sources_for_book", _boom)
+
+    result = await processor.apply_manual_candidate(
+        None,
+        environment["chapter"],
+        GOOD_SRC,
+        environment["good_ch_id"],
+        expected_content_hash=seeded["contentHash"],
+        local_only=True,
+    )
+
+    assert result["ok"] is True
+    assert result["manual"]["sourceId"] == GOOD_SRC
+    assert result["manual"]["contentHash"] == seeded["contentHash"]
+    assert result["manual"]["sourceOrigin"] == "local_version"
+    row = _chapter_row(environment["db_path"])
+    assert row["status"] == "fallback"
+    assert row["fallback_source_id"] == GOOD_SRC
+    manual_meta = json.loads(row["manual_supplement_json"])
+    assert manual_meta["contentHash"] == seeded["contentHash"]
+    assert manual_meta["sourceOrigin"] == "local_version"
+
+
+@pytest.mark.asyncio
+async def test_local_apply_rejects_changed_content_hash(environment, monkeypatch):
+    processor = environment["processor"]
+    _seed_manual_version(
+        environment,
+        source_id=GOOD_SRC,
+        source_chapter_id=environment["good_ch_id"],
+        content=GOOD_BODY,
+    )
+
+    async def _boom(_book_id, _payload, **_kwargs):
+        raise AssertionError("local-only apply must not discover sources")
+
+    monkeypatch.setattr(processor, "_ensure_candidate_sources_for_book", _boom)
+
+    with pytest.raises(ValueError, match="manual_candidate_version_changed"):
+        await processor.apply_manual_candidate(
+            None,
+            environment["chapter"],
+            GOOD_SRC,
+            environment["good_ch_id"],
+            expected_content_hash=_hash_text(SHORT_BODY),
+            local_only=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_apply_rejects_missing_local_body(environment, monkeypatch):
+    processor = environment["processor"]
+    chapter_id = environment["chapter"]["chapterId"]
+    with sqlite3.connect(environment["db_path"]) as conn:
+        conn.execute(
+            """INSERT INTO target_chapter_bindings
+               (aggregate_book_id, target_chapter_id, source_id, source_book_id,
+                source_chapter_id, source_version_id, anchor_version, match_basis,
+                confidence, policy_version, pending_generation, processed_generation,
+                status, reject_reason, updated_at)
+               VALUES (?, ?, ?, '', ?, 'missing-version', '', 'manual_test', 1.0,
+                       'local-aggregation-v1', 1, 0, 'bound', '', datetime('now'))""",
+            (BOOK_ID, chapter_id, GOOD_SRC, environment["good_ch_id"]),
+        )
+        conn.commit()
+
+    async def _boom(_book_id, _payload, **_kwargs):
+        raise AssertionError("local-only apply must not discover sources")
+
+    monkeypatch.setattr(processor, "_ensure_candidate_sources_for_book", _boom)
+
+    with pytest.raises(ValueError, match="manual_local_version_missing"):
+        await processor.apply_manual_candidate(
+            None,
+            environment["chapter"],
+            GOOD_SRC,
+            environment["good_ch_id"],
+            local_only=True,
+        )
+
+    with pytest.raises(ValueError, match="manual_target_not_matched"):
+        await processor.apply_manual_candidate(
+            None,
+            environment["chapter"],
+            GOOD_SRC,
+            encode_chapter_id(GOOD_SRC, "https://good.example/ch99.html"),
+            local_only=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_refresh_persists_versions_then_scan_and_apply_work_offline(
+    environment, monkeypatch
+):
+    processor = environment["processor"]
+    scan = await processor.refresh_manual_candidates(
+        environment["catalog"], environment["chapter"]
+    )
+
+    assert scan["refreshed"] is True
+    assert scan["localOnly"] is True
+    assert scan["refreshedCount"] >= 2
+    assert scan["sourceErrors"] == []
+    by_source = {item["sourceId"]: item for item in scan["items"]}
+    assert set(by_source) == {SHORT_SRC, GOOD_SRC}
+    assert by_source[GOOD_SRC]["sourceOrigin"] == "local_version"
+    assert by_source[GOOD_SRC]["contentHash"] == _hash_text(GOOD_BODY)
+
+    with sqlite3.connect(environment["db_path"]) as conn:
+        catalog_rows = conn.execute(
+            """SELECT COUNT(*) FROM source_catalog_entries
+               WHERE aggregate_book_id = ? AND source_id IN (?, ?)""",
+            (BOOK_ID, SHORT_SRC, GOOD_SRC),
+        ).fetchone()[0]
+        version_rows = conn.execute(
+            """SELECT COUNT(*) FROM source_chapter_versions
+               WHERE aggregate_book_id = ? AND source_id IN (?, ?)""",
+            (BOOK_ID, SHORT_SRC, GOOD_SRC),
+        ).fetchone()[0]
+    assert catalog_rows >= 2
+    assert version_rows >= 2
+
+    offline = AggregateProcessor(environment["db_path"])
+    monkeypatch.setattr(offline, "_is_official_source", lambda sid: sid == OFFICIAL_SRC)
+
+    async def _boom(_book_id, _payload, **_kwargs):
+        raise AssertionError("offline scan must not discover sources")
+
+    monkeypatch.setattr(offline, "_ensure_candidate_sources_for_book", _boom)
+    offline_scan = await offline.scan_manual_candidates(
+        None, environment["chapter"], local_only=True
+    )
+    offline_by_source = {item["sourceId"]: item for item in offline_scan["items"]}
+    assert offline_by_source[GOOD_SRC]["contentHash"] == _hash_text(GOOD_BODY)
+
+    result = await offline.apply_manual_candidate(
+        None,
+        environment["chapter"],
+        GOOD_SRC,
+        environment["good_ch_id"],
+        expected_content_hash=_hash_text(GOOD_BODY),
+        local_only=True,
+    )
+    assert result["ok"] is True
+    assert result["manual"]["contentHash"] == _hash_text(GOOD_BODY)
+

@@ -505,3 +505,162 @@ def test_reading_disabled_plugin_chapter_does_not_use_cached_content(fixture_cli
     chapter_res = fixture_client.get(f"/api/legado/chapter/{chapter_id}")
 
     assert chapter_res.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_chapter_reviews_single_flight_and_reply_view_skips_body_and_full_reviews(
+    fixture_client, monkeypatch
+):
+    """One upstream review load per (chapter, auth scope), and reply pages stay cheap.
+
+    Concurrent identical loads share a single upstream request while keeping
+    per-caller copies; a reply page reads only the reply list plus whatever review
+    context is already cached; and the aggregate body path never fetches reviews.
+    """
+    import asyncio
+
+    import app.api.legado as legado_api
+
+    legado_api.chapter_review_cache.clear()
+    legado_api.review_reply_cache.clear()
+    try:
+        # -- single-flight plus per-user scope isolation --------------------
+        calls = {"chapter_reviews": 0}
+        release = asyncio.Event()
+
+        class SharedCatalog:
+            async def chapter_reviews(self, chapter_id):
+                calls["chapter_reviews"] += 1
+                await release.wait()
+                return {
+                    "chapterEnd": [],
+                    "paragraphs": {},
+                    "authorReviews": [],
+                    "summary": {"totalReviews": 1},
+                }
+
+        shared_catalog = SharedCatalog()
+        tasks = [
+            asyncio.create_task(
+                legado_api._chapter_reviews(
+                    "shared-chapter",
+                    catalog=shared_catalog,
+                    auth_scope="user:u1",
+                )
+            )
+            for _ in range(4)
+        ]
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert calls["chapter_reviews"] == 1
+
+        release.set()
+        results = await asyncio.gather(*tasks)
+        assert calls["chapter_reviews"] == 1
+        assert all(result["summary"]["totalReviews"] == 1 for result in results)
+        results[0]["chapterEnd"].append({"id": "mutated"})
+        assert all(result["chapterEnd"] == [] for result in results[1:])
+
+        await legado_api._chapter_reviews(
+            "shared-chapter",
+            catalog=shared_catalog,
+            auth_scope="user:u2",
+        )
+        assert calls["chapter_reviews"] == 2
+
+        # -- reply page: no chapter body, no full review load ---------------
+        catalog_calls = {"chapter": 0, "chapter_reviews": 0, "review_replies": 0}
+
+        async def counting_chapter(_self, _chapter_id, **_kwargs):
+            catalog_calls["chapter"] += 1
+            return {"title": "不应读取的正文"}
+
+        async def counting_chapter_reviews(_self, _chapter_id, **_kwargs):
+            catalog_calls["chapter_reviews"] += 1
+            return {"chapterEnd": [], "summary": {}, "paragraphs": {}}
+
+        async def counting_review_replies(
+            _self,
+            _chapter_id,
+            _root_review_id,
+            *,
+            page=1,
+            page_size=10,
+            cursor_id=0,
+        ):
+            catalog_calls["review_replies"] += 1
+            return {
+                "comments": [{"id": "reply-1", "content": "第一条回复"}],
+                "totalCount": 1,
+                "page": page,
+                "pageSize": page_size,
+                "hasMore": False,
+            }
+
+        monkeypatch.setattr(legado_api.Catalog, "chapter", counting_chapter)
+        monkeypatch.setattr(
+            legado_api.Catalog, "chapter_reviews", counting_chapter_reviews
+        )
+        monkeypatch.setattr(
+            legado_api.Catalog, "review_replies", counting_review_replies
+        )
+
+        from app.source_plugins.id_codec import encode_chapter_id
+
+        chapter_id = encode_chapter_id(
+            "fixture_reading", "https://example.com/book/1/1.html"
+        )
+        legado_api.chapter_review_cache.clear()
+        legado_api.review_reply_cache.clear()
+
+        first = fixture_client.get(
+            f"/api/legado/chapter/{chapter_id}/reviews/view?rootReviewId=123"
+        )
+        second = fixture_client.get(
+            f"/api/legado/chapter/{chapter_id}/reviews/view?rootReviewId=123"
+        )
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert catalog_calls == {
+            "chapter": 0,
+            "chapter_reviews": 0,
+            "review_replies": 1,
+        }
+
+        # -- aggregate body path only reads whatever reviews are cached -----
+        from app.services.aggregate_virtual_source import VIRTUAL_SOURCE_ID
+
+        author_say = "作者说：这一章写得比较慢，感谢大家一直以来的支持与等待。"
+        content = f"正文第一段。\n\n{author_say}\n\n正文第二段。"
+        before_aggregate = dict(catalog_calls)
+
+        untouched = await legado_api._apply_reading_content_gates(
+            chapter_id=chapter_id,
+            content=content,
+            source_id=VIRTUAL_SOURCE_ID,
+            catalog=None,
+            apply_purify=False,
+            auth_scope="user:u1",
+        )
+        assert untouched == content
+        assert catalog_calls == before_aggregate
+
+        legado_api.chapter_review_cache.set(
+            legado_api._chapter_review_cache_key(chapter_id, "user:u1"),
+            {"authorReviews": [{"content": author_say}], "summary": {}},
+        )
+        stripped = await legado_api._apply_reading_content_gates(
+            chapter_id=chapter_id,
+            content=content,
+            source_id=VIRTUAL_SOURCE_ID,
+            catalog=None,
+            apply_purify=False,
+            auth_scope="user:u1",
+        )
+        assert author_say not in stripped
+        assert "正文第一段。" in stripped
+        assert "正文第二段。" in stripped
+        assert catalog_calls == before_aggregate
+    finally:
+        legado_api.chapter_review_cache.clear()
+        legado_api.review_reply_cache.clear()

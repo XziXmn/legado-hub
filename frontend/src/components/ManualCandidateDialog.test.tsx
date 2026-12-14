@@ -17,6 +17,7 @@ vi.mock("@/lib/api", () => ({
   apiErrorMessage: (error: any, fallback: string) => error?.message || fallback,
   api: {
     scanManualChapterCandidates: vi.fn(),
+    refreshManualChapterCandidates: vi.fn(),
     applyManualChapterCandidate: vi.fn(),
   },
 }))
@@ -92,6 +93,7 @@ describe("ManualCandidateDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks()
     ;(api.scanManualChapterCandidates as any).mockResolvedValue({ ok: true, scan: scanPayload })
+    ;(api.refreshManualChapterCandidates as any).mockResolvedValue({ ok: true, scan: scanPayload })
     ;(api.applyManualChapterCandidate as any).mockResolvedValue({ ok: true })
   })
 
@@ -166,6 +168,85 @@ describe("ManualCandidateDialog", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/manual_target_not_matched/)).toBeInTheDocument()
+    })
+  })
+
+  it("passes the captured content hash when the candidate carries one", async () => {
+    const user = userEvent.setup()
+    const hashed = {
+      ...scanPayload,
+      localOnly: true,
+      items: scanPayload.items.map((item) => (
+        item.sourceId === "good_src" ? { ...item, contentHash: "hash-good" } : item
+      )),
+    }
+    ;(api.scanManualChapterCandidates as any).mockResolvedValue({ ok: true, scan: hashed })
+    renderDialog()
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("manual-candidate-item")).toHaveLength(2)
+    })
+    const applyButtons = screen.getAllByTestId("manual-candidate-apply")
+    await user.click(applyButtons[1])
+    await user.click(applyButtons[1])
+
+    await waitFor(() => {
+      expect(api.applyManualChapterCandidate).toHaveBeenCalledTimes(1)
+    })
+    expect(api.applyManualChapterCandidate).toHaveBeenCalledWith(
+      "book-1",
+      "ch-2",
+      { sourceId: "good_src", sourceChapterId: "good-ch2", expectedContentHash: "hash-good" },
+    )
+  })
+
+  it("refreshes captured candidates on demand and renders the new list", async () => {
+    const user = userEvent.setup()
+    const refreshed = {
+      ...scanPayload,
+      localOnly: true,
+      refreshed: true,
+      items: scanPayload.items.map((item) => ({
+        ...item,
+        contentHash: `hash-${item.sourceId}`,
+        sourceOrigin: "local_version",
+      })),
+    }
+    ;(api.refreshManualChapterCandidates as any).mockResolvedValue({ ok: true, scan: refreshed })
+    renderDialog()
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("manual-candidate-item")).toHaveLength(2)
+    })
+
+    await user.click(screen.getByTestId("manual-candidate-refresh"))
+
+    await waitFor(() => {
+      expect(api.refreshManualChapterCandidates).toHaveBeenCalledWith("book-1", "ch-2")
+    })
+    await waitFor(() => {
+      expect(screen.getAllByTestId("manual-candidate-apply")[1]).toBeEnabled()
+    })
+    expect(screen.getAllByTestId("manual-candidate-item")).toHaveLength(2)
+  })
+
+  it("explains a changed candidate version in Chinese", async () => {
+    const user = userEvent.setup()
+    ;(api.applyManualChapterCandidate as any).mockResolvedValue({
+      ok: false,
+      error: "manual_candidate_version_changed",
+    })
+    renderDialog()
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("manual-candidate-item")).toHaveLength(2)
+    })
+    const applyButtons = screen.getAllByTestId("manual-candidate-apply")
+    await user.click(applyButtons[1])
+    await user.click(applyButtons[1])
+
+    await waitFor(() => {
+      expect(screen.getByText(/候选内容已变化，请刷新来源后再采纳/)).toBeInTheDocument()
     })
   })
 })

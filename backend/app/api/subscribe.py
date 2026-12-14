@@ -6,6 +6,7 @@ Copyright (c) 2026 moo. All rights reserved.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import sqlite3
@@ -22,6 +23,11 @@ from app.core.legado_source import generate_legado_source
 from app.services.aggregate_processor import AggregateProcessor
 from app.services.aggregate_virtual_source import VIRTUAL_SOURCE_ID, unpack_aggregate_chapter_url
 from app.services.library_books import library_books_service
+from app.services.reading_search_ranking import (
+    MAX_TIER4_AUTHOR_PARTIAL_ITEMS,
+    count_tier4_items,
+    rank_reading_items,
+)
 from app.services.shared_book_job_types import SharedBookJobType
 from app.services.shared_book_scheduler import SharedBookScheduler
 from app.services.subscription_search import subscription_search_service
@@ -52,6 +58,12 @@ _READING_SEARCH_TIMEOUT_MS = 120_000
 _READING_SEARCH_PAGE1_WAIT_MS = 6_000
 _READING_SEARCH_FOLLOW_WAIT_MS = 20_000
 _READING_SEARCH_POLL_SECONDS = 0.1
+_READING_SEARCH_PAGE_SIZE = 20
+_READING_SEARCH_RETRY_WINDOW_SECONDS = 2.0
+_READING_SEARCH_SESSION_TTL_SECONDS = 1800.0
+_READING_SEARCH_SESSION_MAX_COUNT = 200
+_READING_SEARCH_SESSION_MAX_BYTES = 16 * 1024 * 1024
+_READING_SEARCH_LOCAL_POOL_SIZE = 200
 _MAX_READING_SEARCH_OWNERS = 1024
 _legado_search_service: SearchJobService | None = None
 _legado_search_service_init_token = None
@@ -60,6 +72,7 @@ _legado_search_owners_lock = threading.Lock()
 # user_id + keyword -> progressive third-party job state
 _legado_search_progress: dict[str, dict[str, Any]] = {}
 _legado_search_progress_lock = threading.Lock()
+_legado_deadline_tasks: dict[str, asyncio.Task[None]] = {}
 _LIBRARY_CHAPTER_STATUSES = {
     "all",
     "pending",
@@ -282,9 +295,28 @@ def _public_legado_search_item(
         is_aggregate=is_aggregate,
     )
     last_chapter = _public_search_text(item.get("lastChapter"), max_length=500)
+    local_last_chapter = (
+        _public_search_text(item.get("localPublishedLastChapter"), max_length=500)
+        if is_aggregate
+        else ""
+    )
+    default_reading_last_chapter = " · ".join(
+        part for part in (source_name, last_chapter) if part
+    )
+    if local_last_chapter and local_last_chapter != last_chapter:
+        # The site's latest title and our published tail are different facts;
+        # the Reading row must never pass a preview off as a full chapter.
+        default_reading_last_chapter = " · ".join(
+            part
+            for part in (
+                source_name,
+                f"本地已发布 {local_last_chapter}",
+                f"站点 {last_chapter}" if last_chapter else "",
+            )
+            if part
+        )
     reading_last_chapter = _public_search_text(
-        item.get("readingLastChapter")
-        or " · ".join(part for part in (source_name, last_chapter) if part),
+        item.get("readingLastChapter") or default_reading_last_chapter,
         max_length=800,
     )
     # Lane-scoped bookUrl host already differs; for multi-source fusion, also
@@ -325,21 +357,83 @@ def _public_legado_search_item(
     return public_item
 
 
+def _user_subscribed_book_ids(user_id: str) -> set[str]:
+    """Return only the caller's active/paused subscriptions.
+
+    Archived rows never earn personal ranking, and another user's subscription
+    must never influence this session. Any failure degrades to an empty set:
+    ranking metadata is never a reason to fail a search.
+    """
+    user = str(user_id or "").strip()
+    if not user:
+        return set()
+    db_path = getattr(user_subscriptions_service, "db_path", None) or getattr(
+        library_books_service, "db_path", None
+    )
+    if not db_path:
+        try:
+            from app.config import DB_PATH
+
+            db_path = DB_PATH
+        except Exception:
+            return set()
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+    except Exception:
+        logger.debug("Subscribed book id lookup failed to open the database", exc_info=True)
+        return set()
+    try:
+        rows = conn.execute(
+            """
+            SELECT aggregate_book_id
+            FROM user_book_subscriptions
+            WHERE user_id = ? AND status IN ('active', 'paused')
+            """,
+            (user,),
+        ).fetchall()
+    except Exception:
+        logger.debug("Subscribed book id lookup failed", exc_info=True)
+        return set()
+    finally:
+        conn.close()
+    return {str(row[0]) for row in rows if row and str(row[0] or "")}
+
+
 def _collect_library_search_items(
     *,
     keyword: str,
     page: int,
     base_api: str,
     user_id: str,
+    limit: int = _READING_SEARCH_PAGE_SIZE,
 ) -> list[dict]:
     """Subscription library first, then published shared books (same keyword).
 
     Only used on Legado search page=1 so later pages can carry third-party hits
-    without re-emitting the same library rows.
+    without re-emitting the same library rows. ``limit`` freezes the local page
+    pool; the default keeps the historical first-screen size.
     """
     raw_items: list[dict] = []
     if not keyword.strip() or page > 1:
         return raw_items
+    safe_limit = max(1, min(int(limit or _READING_SEARCH_PAGE_SIZE), 200))
+    try:
+        fast_query = getattr(
+            user_subscriptions_service, "list_visible_books_for_search", None
+        )
+        if callable(fast_query):
+            books = fast_query(user_id, keyword=keyword, limit=safe_limit)
+            raw_items.extend(
+                library_books_service.build_search_injected_item(book, base_api=base_api)
+                for book in books
+                if isinstance(book, dict)
+                and book.get("searchVisibilityStatus") == "visible"
+                and int(book.get("visibleProcessedChapters", 0) or 0) > 0
+            )
+            return raw_items
+    except Exception:
+        logger.exception("Reading shared-book fast search failed")
+
     try:
         subscribed_books = user_subscriptions_service.list_books(
             user_id,
@@ -361,7 +455,7 @@ def _collect_library_search_items(
         published = library_books_service.page_published_books(
             keyword=keyword,
             page=1,
-            page_size=20,
+            page_size=min(safe_limit, 100),
         )
         raw_items.extend(
             library_books_service.build_search_injected_item(book, base_api=base_api)
@@ -462,6 +556,543 @@ def _legado_search_mode_for_lane(lane: str) -> str:
     return "source_lan" if str(lane or "").strip().lower() == "lan" else "source"
 
 
+class ReadingSearchSession:
+    """One Reading search page pool for a ``(user, keyword, lane)`` triplet.
+
+    State is stored in a plain dict (``legacy_dict``) so callers and tests that
+    already inspect ``_legado_search_progress[key]`` keep working: every typed
+    property reads and writes the same mapping object.
+    """
+
+    def __init__(self, legacy_dict: dict[str, Any] | None = None) -> None:
+        self.legacy_dict: dict[str, Any] = (
+            legacy_dict if legacy_dict is not None else {}
+        )
+
+    # -- dict compatibility ------------------------------------------------
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.legacy_dict.get(key, default)
+
+    def setdefault(self, key: str, default: Any) -> Any:
+        return self.legacy_dict.setdefault(key, default)
+
+    def __getitem__(self, key: str) -> Any:
+        return self.legacy_dict[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self.legacy_dict[key] = value
+
+    def __contains__(self, key: str) -> bool:
+        return key in self.legacy_dict
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"ReadingSearchSession({self.legacy_dict!r})"
+
+    # -- typed views --------------------------------------------------------
+    def _float(self, key: str) -> float:
+        try:
+            return float(self.legacy_dict.get(key) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _int(self, key: str) -> int:
+        try:
+            return int(self.legacy_dict.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @property
+    def job_id(self) -> str:
+        return str(self.legacy_dict.get("job_id") or "")
+
+    @job_id.setter
+    def job_id(self, value: str) -> None:
+        self.legacy_dict["job_id"] = str(value or "")
+
+    @property
+    def started_at(self) -> float:
+        return self._float("started_at")
+
+    @started_at.setter
+    def started_at(self, value: float) -> None:
+        self.legacy_dict["started_at"] = float(value or 0.0)
+
+    @property
+    def generation(self) -> int:
+        return self._int("generation")
+
+    @generation.setter
+    def generation(self, value: int) -> None:
+        self.legacy_dict["generation"] = int(value or 0)
+
+    @property
+    def last_page1_at(self) -> float:
+        return self._float("last_page1_at")
+
+    @last_page1_at.setter
+    def last_page1_at(self, value: float) -> None:
+        self.legacy_dict["last_page1_at"] = float(value or 0.0)
+
+    @property
+    def last_accessed_at(self) -> float:
+        return self._float("last_accessed_at")
+
+    @last_accessed_at.setter
+    def last_accessed_at(self, value: float) -> None:
+        self.legacy_dict["last_accessed_at"] = float(value or 0.0)
+
+    @property
+    def expires_at(self) -> float:
+        return self._float("expires_at")
+
+    @expires_at.setter
+    def expires_at(self, value: float) -> None:
+        self.legacy_dict["expires_at"] = float(value or 0.0)
+
+    @property
+    def emitted_ids(self) -> set[str]:
+        value = self.legacy_dict.get("emitted_ids")
+        if not isinstance(value, set):
+            value = set(value or ())
+            self.legacy_dict["emitted_ids"] = value
+        return value
+
+    @emitted_ids.setter
+    def emitted_ids(self, value: set[str]) -> None:
+        self.legacy_dict["emitted_ids"] = set(value or ())
+
+    @property
+    def pages(self) -> dict[int, list[str]]:
+        value = self.legacy_dict.get("pages")
+        if not isinstance(value, dict):
+            value = {}
+            self.legacy_dict["pages"] = value
+        return value
+
+    @pages.setter
+    def pages(self, value: dict[int, list[str]]) -> None:
+        self.legacy_dict["pages"] = dict(value or {})
+
+    @property
+    def items_by_id(self) -> dict[str, dict]:
+        value = self.legacy_dict.get("items_by_id")
+        if not isinstance(value, dict):
+            value = {}
+            self.legacy_dict["items_by_id"] = value
+        return value
+
+    @property
+    def local_pool_ids(self) -> list[str]:
+        value = self.legacy_dict.get("local_pool_ids")
+        if not isinstance(value, list):
+            value = []
+            self.legacy_dict["local_pool_ids"] = value
+        return value
+
+    @property
+    def local_cursor(self) -> int:
+        return self._int("local_cursor")
+
+    @local_cursor.setter
+    def local_cursor(self, value: int) -> None:
+        self.legacy_dict["local_cursor"] = max(0, int(value or 0))
+
+    @property
+    def page_locks(self) -> dict[int, Any]:
+        value = self.legacy_dict.get("page_locks")
+        if not isinstance(value, dict):
+            value = {}
+            self.legacy_dict["page_locks"] = value
+        return value
+
+    @property
+    def subscribed_book_ids(self) -> set[str]:
+        value = self.legacy_dict.get("subscribed_book_ids")
+        if not isinstance(value, set):
+            value = {str(item) for item in (value or []) if str(item)}
+            self.legacy_dict["subscribed_book_ids"] = value
+        return value
+
+    @subscribed_book_ids.setter
+    def subscribed_book_ids(self, value: Any) -> None:
+        self.legacy_dict["subscribed_book_ids"] = {
+            str(item) for item in (value or set()) if str(item)
+        }
+
+    @property
+    def emitted_tier4_count(self) -> int:
+        return self._int("emitted_tier4_count")
+
+    @emitted_tier4_count.setter
+    def emitted_tier4_count(self, value: int) -> None:
+        self.legacy_dict["emitted_tier4_count"] = max(0, int(value or 0))
+
+
+def _coerce_reading_session(entry: Any) -> ReadingSearchSession | None:
+    if isinstance(entry, ReadingSearchSession):
+        return entry
+    if isinstance(entry, dict):
+        return ReadingSearchSession(entry)
+    return None
+
+
+def _load_reading_session(progress_key: str) -> ReadingSearchSession | None:
+    with _legado_search_progress_lock:
+        entry = _legado_search_progress.get(progress_key)
+    session = _coerce_reading_session(entry)
+    if session is not None:
+        session.last_accessed_at = _reading_search_now()
+    return session
+
+
+def _store_reading_session(
+    progress_key: str, session: ReadingSearchSession
+) -> ReadingSearchSession:
+    session.last_accessed_at = _reading_search_now()
+    with _legado_search_progress_lock:
+        _legado_search_progress[progress_key] = session.legacy_dict
+    _evict_reading_search_sessions()
+    return session
+
+
+def _reading_session_value(entry: Any, key: str, default: Any = None) -> Any:
+    """Read one field from a typed session, a raw dict, or a stub object."""
+    if isinstance(entry, ReadingSearchSession):
+        return entry.legacy_dict.get(key, default)
+    if isinstance(entry, dict):
+        return entry.get(key, default)
+    return getattr(entry, key, default)
+
+
+def _reading_session_float(entry: Any, key: str, default: float = 0.0) -> float:
+    try:
+        return float(_reading_session_value(entry, key, default) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _estimate_reading_payload_bytes(value: Any) -> int:
+    """Cheap size estimate used only for the in-memory session budget."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return len(value.encode("utf-8", "ignore")) + 8
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) + 8
+    if isinstance(value, (bool, int, float)):
+        return 8
+    if isinstance(value, dict):
+        return 16 + sum(
+            _estimate_reading_payload_bytes(key)
+            + _estimate_reading_payload_bytes(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return 16 + sum(_estimate_reading_payload_bytes(item) for item in value)
+    return len(str(value).encode("utf-8", "ignore")) + 8
+
+
+def _estimate_reading_session_bytes(entry: Any) -> int:
+    total = 0
+    for key in (
+        "emitted_ids",
+        "pages",
+        "items_by_id",
+        "local_pool_ids",
+        "subscribed_book_ids",
+    ):
+        total += _estimate_reading_payload_bytes(_reading_session_value(entry, key))
+    return max(total, 1)
+
+
+def _reading_session_is_active(entry: Any, now: float) -> bool:
+    """Active means the retry window is open or a backend job is still running."""
+    expires_at = _reading_session_float(entry, "expires_at")
+    if expires_at and expires_at <= now:
+        return False
+    last_page1_at = _reading_session_float(entry, "last_page1_at")
+    if last_page1_at and now - last_page1_at <= _READING_SEARCH_RETRY_WINDOW_SECONDS:
+        return True
+    job_id = str(_reading_session_value(entry, "job_id", "") or "")
+    if not job_id or _legado_search_service is None:
+        return False
+    return _search_session_status(_legado_search_service, job_id) in {
+        "pending",
+        "running",
+    }
+
+
+def _evict_reading_search_sessions(now: float | None = None) -> int:
+    """Bound the Reading search session pool by TTL, count and bytes.
+
+    Expired entries always go; an entry inside its retry window or backed by a
+    running job is never evicted, so a reader paging through results cannot lose
+    continuation state to a background cleanup.
+    """
+    current = float(_reading_search_now() if now is None else now)
+    with _legado_search_progress_lock:
+        entries = dict(_legado_search_progress)
+    if not entries:
+        return 0
+
+    def expired(key: str, entry: Any) -> bool:
+        expires_at = _reading_session_float(entry, "expires_at")
+        return bool(expires_at) and expires_at <= current
+
+    evicted_keys = [key for key, entry in entries.items() if expired(key, entry)]
+    remaining = {
+        key: entry for key, entry in entries.items() if key not in set(evicted_keys)
+    }
+
+    def within_budget() -> bool:
+        if len(remaining) > _READING_SEARCH_SESSION_MAX_COUNT:
+            return False
+        return (
+            sum(_estimate_reading_session_bytes(entry) for entry in remaining.values())
+            <= _READING_SEARCH_SESSION_MAX_BYTES
+        )
+
+    if not within_budget():
+        ordered = sorted(
+            remaining.items(),
+            key=lambda pair: (
+                _reading_session_float(pair[1], "last_accessed_at"),
+                _reading_session_float(pair[1], "started_at"),
+            ),
+        )
+        for key, entry in ordered:
+            if within_budget():
+                break
+            if _reading_session_is_active(entry, current):
+                continue
+            evicted_keys.append(key)
+            remaining.pop(key, None)
+
+    if not evicted_keys:
+        return 0
+
+    evicted_set = set(evicted_keys)
+    with _legado_search_progress_lock:
+        for key in evicted_set:
+            _legado_search_progress.pop(key, None)
+        active_job_ids = {
+            str(_reading_session_value(entry, "job_id", "") or "")
+            for entry in _legado_search_progress.values()
+        }
+        active_job_ids.discard("")
+
+    with _legado_search_owners_lock:
+        for job_id in list(_legado_search_owners):
+            if not job_id or job_id in active_job_ids:
+                continue
+            task = _legado_deadline_tasks.get(job_id)
+            if task is not None and not task.done():
+                continue
+            _legado_search_owners.pop(job_id, None)
+
+    for job_id in list(_legado_deadline_tasks):
+        if not job_id or job_id in active_job_ids:
+            continue
+        task = _legado_deadline_tasks.get(job_id)
+        if task is None or task.done():
+            _legado_deadline_tasks.pop(job_id, None)
+
+    return len(evicted_keys)
+
+
+def _search_session_status(search_service: Any, job_id: str) -> str:
+    if not job_id:
+        return ""
+    getter = getattr(search_service, "get_session", None)
+    if not callable(getter):
+        return ""
+    try:
+        session = getter(job_id)
+    except Exception:
+        logger.debug("Reading search session lookup failed", exc_info=True)
+        return ""
+    return str(getattr(session, "status", "") or "")
+
+
+def _reading_session_snapshot(
+    session: ReadingSearchSession,
+    search_service: Any,
+    *,
+    status_hint: str = "",
+) -> dict:
+    job_id = session.job_id
+    if not job_id:
+        return {"jobId": "", "status": "completed", "liveSearchPending": False}
+    status = (
+        status_hint
+        or _search_session_status(search_service, job_id)
+        or "running"
+    )
+    return {
+        "jobId": job_id,
+        "status": status,
+        "liveSearchPending": status not in _TERMINAL_SEARCH_STATUSES,
+    }
+
+
+def _reading_session_usable(
+    session: ReadingSearchSession, *, user_id: str
+) -> bool:
+    """True when a later page has an unexpired page1 to continue."""
+    if session.pages or session.local_pool_ids:
+        return True
+    job_id = session.job_id
+    return bool(job_id and _owns_legado_search(job_id, user_id))
+
+
+def _empty_reading_search_page(
+    *,
+    keyword: str,
+    page: int,
+    base_api: str,
+    user_id: str,
+    allowed_source_ids: set[str],
+) -> dict:
+    return _legado_search_payload(
+        keyword=keyword,
+        page=page,
+        base_api=base_api,
+        user_id=user_id,
+        allowed_source_ids=allowed_source_ids,
+        library_items=[],
+        third_party_items=[],
+        snapshot={"jobId": "", "status": "completed", "liveSearchPending": False},
+    )
+
+
+def _visible_library_book_ids(aggregate_book_ids: list[str]) -> set[str]:
+    """Light SQL check that frozen shared-book ids are still searchable."""
+    ids = {str(value or "").strip() for value in aggregate_book_ids}
+    ids.discard("")
+    if not ids:
+        return set()
+    db_path = getattr(library_books_service, "db_path", None)
+    if not db_path:
+        return ids
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        with sqlite3.connect(str(db_path)) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT aggregate_book_id
+                FROM aggregate_book_tasks
+                WHERE aggregate_book_id IN ({placeholders})
+                  AND search_visibility_status = 'visible'
+                  AND COALESCE(visible_processed_chapters, 0) > 0
+                """,
+                tuple(sorted(ids)),
+            ).fetchall()
+    except sqlite3.Error:
+        logger.debug("Reading search replay visibility check failed", exc_info=True)
+        return ids
+    return {str(row[0] or "") for row in rows}
+
+
+def _replay_page_items(
+    session: ReadingSearchSession,
+    page: int,
+    *,
+    base_api: str,
+    allowed_source_ids: set[str],
+) -> list[dict]:
+    """Re-validate one already-fixed page without backfilling removed rows."""
+    page_ids = session.pages.get(page) or []
+    if not page_ids:
+        return []
+    items_by_id = session.items_by_id
+    raw_items: list[dict] = []
+    local_ids: list[str] = []
+    for book_id in page_ids:
+        item = items_by_id.get(book_id)
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("sourceId") or "") == VIRTUAL_SOURCE_ID:
+            aggregate_book_id = str(item.get("aggregateBookId") or "").strip()
+            if aggregate_book_id:
+                local_ids.append(aggregate_book_id)
+        raw_items.append(item)
+    if local_ids:
+        visible = _visible_library_book_ids(local_ids)
+        raw_items = [
+            item
+            for item in raw_items
+            if str(item.get("sourceId") or "") != VIRTUAL_SOURCE_ID
+            or not str(item.get("aggregateBookId") or "").strip()
+            or str(item.get("aggregateBookId") or "") in visible
+        ]
+    return [
+        item
+        for item in raw_items
+        if str(item.get("sourceId") or "") in allowed_source_ids
+        or str(item.get("sourceId") or "") == VIRTUAL_SOURCE_ID
+    ]
+
+
+def _remember_reading_items(
+    session: ReadingSearchSession,
+    items: list[dict],
+    *,
+    base_api: str,
+    allowed_source_ids: set[str],
+) -> list[tuple[str, dict]]:
+    remembered: list[tuple[str, dict]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        book_id = _item_book_id(
+            item, base_api=base_api, allowed_source_ids=allowed_source_ids
+        )
+        if not book_id:
+            continue
+        if book_id not in session.items_by_id:
+            session.items_by_id[book_id] = dict(item)
+        remembered.append((book_id, session.items_by_id[book_id]))
+    return remembered
+
+
+def _page_lock(session: ReadingSearchSession, page: int) -> asyncio.Lock:
+    """Per-page single-flight lock, rebound when the event loop changes."""
+    loop = asyncio.get_running_loop()
+    with _legado_search_progress_lock:
+        locks = session.page_locks
+        entry = locks.get(page)
+        stored_loop: Any = None
+        lock: asyncio.Lock | None = None
+        if isinstance(entry, tuple) and len(entry) == 2:
+            stored_loop, lock = entry
+            if not isinstance(lock, asyncio.Lock):
+                lock = None
+        if lock is None or stored_loop is not loop:
+            lock = asyncio.Lock()
+            locks[page] = (loop, lock)
+        return lock
+
+
+def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Drop optional kwargs a duck-typed search service does not accept.
+
+    Keeps one call site working against both the real ``SearchJobService`` and
+    lightweight test doubles that predate newly added optional parameters.
+    Only parameter names are filtered; no exception is swallowed.
+    """
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    parameters = signature.parameters
+    if any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    ):
+        return dict(kwargs)
+    return {key: value for key, value in kwargs.items() if key in parameters}
+
+
 def _third_party_snapshot_items(
     search_service: SearchJobService,
     job_id: str,
@@ -470,8 +1101,15 @@ def _third_party_snapshot_items(
 ) -> tuple[list[dict], dict | None]:
     snapshot = search_service.session_snapshot(
         job_id,
-        base_api=base_api,
-        include_official_sources=False,
+        **_filter_supported_kwargs(
+            search_service.session_snapshot,
+            {
+                "base_api": base_api,
+                "include_official_sources": False,
+                "reading_author_match": True,
+                "include_library_injection": False,
+            },
+        ),
     )
     if not isinstance(snapshot, dict):
         return [], None
@@ -490,6 +1128,44 @@ def _item_book_id(item: dict, *, base_api: str, allowed_source_ids: set[str]) ->
         allowed_source_ids=allowed_source_ids,
     )
     return str((public_item or {}).get("bookId") or "")
+
+
+def _normalize_search_text(value: str) -> str:
+    return "".join(str(value or "").lower().split())
+
+
+def _has_exact_title_hit(items: list[dict], keyword: str) -> bool:
+    """True when one item's title is exactly the searched keyword."""
+    target = _normalize_search_text(keyword)
+    if not target:
+        return False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if _normalize_search_text(item.get("name", "")) == target:
+            return True
+    return False
+
+
+def _has_strong_reading_hit(items: list[dict], keyword: str) -> bool:
+    """Exact title, exact real author, or a score at the global filter."""
+    from app.services.live_acceptance import normalize_author_key
+
+    target = _normalize_search_text(keyword)
+    if not target:
+        return False
+    author_target = normalize_author_key(keyword)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if _normalize_search_text(item.get("name", "")) == target:
+            return True
+        author = normalize_author_key(str(item.get("author", "") or ""))
+        if author and author_target and author == author_target:
+            return True
+        if int(item.get("score", 0) or 0) >= 100:
+            return True
+    return False
 
 
 async def _wait_for_legado_search(
@@ -518,18 +1194,28 @@ async def _wait_for_legado_search(
         if session is None or session.status in _TERMINAL_SEARCH_STATUSES:
             return "terminal"
         if stop_on_first_result:
-            live = getattr(session, "live_items", None) or []
-            if isinstance(live, list) and live:
-                if not known:
+            visible_getter = getattr(search_service, "reading_visible_items", None)
+            if callable(visible_getter):
+                visible = visible_getter(
+                    job_id,
+                    base_api=base_api,
+                    include_official_sources=False,
+                )
+            else:
+                visible = [
+                    dict(item)
+                    for item in (getattr(session, "live_items", None) or [])
+                    if isinstance(item, dict)
+                ]
+            public_items = _publicize_search_items(
+                visible,
+                base_api=base_api,
+                allowed_source_ids=allowed,
+            )
+            for item in public_items:
+                book_id = str(item.get("bookId") or "")
+                if book_id and book_id not in known:
                     return "ready"
-                for item in live:
-                    if not isinstance(item, dict):
-                        continue
-                    book_id = _item_book_id(
-                        item, base_api=base_api, allowed_source_ids=allowed
-                    )
-                    if book_id and book_id not in known:
-                        return "ready"
         remaining = deadline - loop.time()
         if remaining <= 0:
             return "deadline"
@@ -551,13 +1237,20 @@ async def _enforce_legado_search_deadline(
         logger.debug("Failed to enforce reading search deadline for %s", job_id, exc_info=True)
 
 
-def _track_legado_deadline_task(task: asyncio.Task[None]) -> None:
-    # Keep a strong ref so the hard-stop task is not GC'd mid-flight.
-    if not hasattr(_track_legado_deadline_task, "_tasks"):
-        _track_legado_deadline_task._tasks = set()  # type: ignore[attr-defined]
-    tasks: set[asyncio.Task[None]] = _track_legado_deadline_task._tasks  # type: ignore[attr-defined]
-    tasks.add(task)
-    task.add_done_callback(tasks.discard)
+def _track_legado_deadline_task(job_id: str, task: asyncio.Task[None]) -> None:
+    # Keep a strong ref so the hard-stop task is not GC'd mid-flight, and never
+    # register two deadlines for the same reused job.
+    existing = _legado_deadline_tasks.get(job_id)
+    if existing is not None and not existing.done():
+        task.cancel()
+        return
+    _legado_deadline_tasks[job_id] = task
+
+    def _forget(completed: asyncio.Task[None]) -> None:
+        if _legado_deadline_tasks.get(job_id) is completed:
+            _legado_deadline_tasks.pop(job_id, None)
+
+    task.add_done_callback(_forget)
 
 
 def _validated_aggregate_book_id(value: str) -> str:
@@ -1170,6 +1863,629 @@ async def legado_search(
         )
 
 
+def _reading_search_now() -> float:
+    """Wall clock for Reading search sessions; tests replace this seam."""
+    return time.time()
+
+
+async def _legado_search_page_one(
+    *,
+    keyword: str,
+    base_api: str,
+    user_id: str,
+    lane: str,
+    progress_key: str,
+    search_service: Any,
+    source_ids: list[str],
+    allowed_source_ids: set[str],
+    search_mode: str,
+    page1_wait: int,
+) -> dict:
+    now = _reading_search_now()
+    previous = _load_reading_session(progress_key)
+    if (
+        previous is not None
+        and 1 in previous.pages
+        and now - previous.last_page1_at <= _READING_SEARCH_RETRY_WINDOW_SECONDS
+        and (not previous.expires_at or now < previous.expires_at)
+    ):
+        # A retry inside the 2s window must not restart the search: replay the
+        # fixed first page, re-validating rows without backfilling removals.
+        raw_items = _replay_page_items(
+            previous, 1, base_api=base_api, allowed_source_ids=allowed_source_ids
+        )
+        snapshot = _reading_session_snapshot(previous, search_service)
+        return _legado_search_payload(
+            keyword=keyword,
+            page=1,
+            base_api=base_api,
+            user_id=user_id,
+            allowed_source_ids=allowed_source_ids,
+            snapshot=snapshot,
+            library_items=raw_items,
+            third_party_items=[],
+        )
+
+    generation = (previous.generation if previous is not None else 0) + 1
+    session = ReadingSearchSession(
+        {
+            "job_id": "",
+            "started_at": now,
+            "generation": generation,
+            "last_page1_at": now,
+            "expires_at": now + _READING_SEARCH_SESSION_TTL_SECONDS,
+            "emitted_ids": set(),
+            "pages": {},
+            "items_by_id": {},
+            "local_pool_ids": [],
+            "local_cursor": 0,
+            "page_locks": {},
+        }
+    )
+    _store_reading_session(progress_key, session)
+
+    library_items: list[dict] = []
+    try:
+        library_items = list(
+            _collect_library_search_items(
+                keyword=keyword,
+                page=1,
+                base_api=base_api,
+                user_id=user_id,
+                limit=_READING_SEARCH_LOCAL_POOL_SIZE,
+            )
+            or []
+        )
+    except Exception:
+        logger.exception("Reading shared-book pool collection failed")
+        library_items = []
+
+    subscribed_ids = _user_subscribed_book_ids(user_id)
+    for item in library_items:
+        aggregate_id = str(item.get("aggregateBookId") or "").strip()
+        if item.get("_readingSubscribed") and aggregate_id:
+            subscribed_ids.add(aggregate_id)
+    session.subscribed_book_ids = subscribed_ids
+    library_items = rank_reading_items(
+        library_items,
+        keyword,
+        subscribed_book_ids=subscribed_ids,
+        max_tier4=MAX_TIER4_AUTHOR_PARTIAL_ITEMS,
+        drop_unmatched=False,
+    )
+    for book_id, _item in _remember_reading_items(
+        session,
+        library_items,
+        base_api=base_api,
+        allowed_source_ids=allowed_source_ids,
+    ):
+        if book_id not in session.local_pool_ids:
+            session.local_pool_ids.append(book_id)
+
+    third_party_items: list[dict] = []
+    if source_ids:
+        try:
+            job = search_service.create_job(
+                **_filter_supported_kwargs(
+                    search_service.create_job,
+                    {
+                        "keyword": keyword,
+                        "page": 1,
+                        "source_ids": source_ids,
+                        "search_mode": search_mode,
+                        "isolation_scope": f"user:{user_id}:{lane}",
+                    },
+                ),
+            )
+            session.job_id = job.job_id
+            _remember_legado_search_owner(job.job_id, user_id)
+            deadline_task = asyncio.create_task(
+                _enforce_legado_search_deadline(
+                    search_service, job.job_id, _READING_SEARCH_TIMEOUT_MS
+                )
+            )
+            _track_legado_deadline_task(job.job_id, deadline_task)
+            third_party_items = await _wait_for_page_one_items(
+                keyword=keyword,
+                base_api=base_api,
+                user_id=user_id,
+                search_service=search_service,
+                job=job,
+                library_items=library_items,
+                allowed_source_ids=allowed_source_ids,
+                page1_wait=page1_wait,
+            )
+        except Exception:
+            logger.exception("Reading third-party page1 search failed")
+            third_party_items = []
+
+    third_party_remembered = list(
+        _remember_reading_items(
+            session,
+            third_party_items,
+            base_api=base_api,
+            allowed_source_ids=allowed_source_ids,
+        )
+    )
+    page_pool_local: list[dict] = []
+    for book_id in session.local_pool_ids:
+        item = session.items_by_id.get(book_id)
+        if isinstance(item, dict):
+            page_pool_local.append(item)
+    ranked_local = rank_reading_items(
+        page_pool_local,
+        keyword,
+        subscribed_book_ids=subscribed_ids,
+        max_tier4=MAX_TIER4_AUTHOR_PARTIAL_ITEMS,
+        drop_unmatched=False,
+    )
+    local_tier4 = count_tier4_items(ranked_local, keyword)
+    ranked_third = rank_reading_items(
+        [item for _book_id, item in third_party_remembered],
+        keyword,
+        subscribed_book_ids=subscribed_ids,
+        max_tier4=max(0, MAX_TIER4_AUTHOR_PARTIAL_ITEMS - local_tier4),
+        drop_unmatched=False,
+    )
+    # Shared books keep their own pool ahead of live third-party rows: a local
+    # subscription is a deliberate reader choice, not a weak keyword echo.
+    selected_items: list[dict] = (ranked_local + ranked_third)[
+        :_READING_SEARCH_PAGE_SIZE
+    ]
+    selected_ids: list[str] = [
+        str(item.get("bookId") or "") for item in selected_items
+    ]
+    # Pagination never relies on a cursor here: a tier-1 third-party hit may
+    # move a local row off page one, and that local book must still surface on
+    # the next page instead of being skipped.
+    session.local_cursor = 0
+    session.emitted_tier4_count = count_tier4_items(selected_items, keyword)
+
+    current = _load_reading_session(progress_key)
+    if current is not None and current.generation == generation:
+        session.pages[1] = selected_ids
+        session.emitted_ids.update(selected_ids)
+        _store_reading_session(progress_key, session)
+
+    snapshot = _reading_session_snapshot(session, search_service)
+    return _legado_search_payload(
+        keyword=keyword,
+        page=1,
+        base_api=base_api,
+        user_id=user_id,
+        allowed_source_ids=allowed_source_ids,
+        snapshot=snapshot,
+        library_items=selected_items,
+        third_party_items=[],
+    )
+
+
+async def _wait_for_page_one_items(
+    *,
+    keyword: str,
+    base_api: str,
+    user_id: str,
+    search_service: Any,
+    job: Any,
+    library_items: list[dict],
+    allowed_source_ids: set[str],
+    page1_wait: int,
+) -> list[dict]:
+    # First-screen budget: an exact local hit, a full local first page, or a
+    # fresh cached exact hit must not block on slow sources, while the live job
+    # keeps running for later pages.
+    local_exact = _has_exact_title_hit(library_items, keyword)
+    local_page_full = len(library_items) >= _READING_SEARCH_PAGE_SIZE
+    fresh_cached: list[dict] = []
+    if not local_exact and not local_page_full:
+        fresh_query = getattr(
+            search_service, "query_fresh_cached_third_party_books", None
+        )
+        if callable(fresh_query):
+            try:
+                fresh_cached = list(
+                    fresh_query(
+                        keyword,
+                        allowed_source_ids=allowed_source_ids,
+                        base_api=base_api,
+                        limit=_READING_SEARCH_PAGE_SIZE,
+                    )
+                    or []
+                )
+            except Exception:
+                fresh_cached = []
+    skip_live_wait = (
+        local_exact
+        or local_page_full
+        or _has_exact_title_hit(fresh_cached, keyword)
+    )
+    if not skip_live_wait:
+        started_loop = asyncio.get_running_loop().time()
+        wait_result = await _wait_for_legado_search(
+            search_service,
+            job.job_id,
+            page1_wait,
+            stop_on_first_result=True,
+            known_book_ids=set(),
+            base_api=base_api,
+            allowed_source_ids=allowed_source_ids,
+        )
+        if wait_result == "ready":
+            elapsed_ms = int((asyncio.get_running_loop().time() - started_loop) * 1000)
+            remaining_ms = max(0, int(page1_wait) - elapsed_ms)
+            probe_items, _probe_snapshot = _third_party_snapshot_items(
+                search_service, job.job_id, base_api=base_api
+            )
+            strong = _has_strong_reading_hit(probe_items, keyword)
+            grace_ms = min(150 if strong else 500, remaining_ms)
+            if grace_ms > 0:
+                await _wait_for_legado_search(
+                    search_service,
+                    job.job_id,
+                    grace_ms,
+                    stop_on_first_result=False,
+                    known_book_ids=set(),
+                    base_api=base_api,
+                    allowed_source_ids=allowed_source_ids,
+                )
+
+    third_party_items, _snapshot = _third_party_snapshot_items(
+        search_service, job.job_id, base_api=base_api
+    )
+    known_ids = {
+        _item_book_id(
+            item, base_api=base_api, allowed_source_ids=allowed_source_ids
+        )
+        for item in third_party_items
+    }
+    for cached_item in fresh_cached:
+        cached_id = _item_book_id(
+            cached_item,
+            base_api=base_api,
+            allowed_source_ids=allowed_source_ids,
+        )
+        if not cached_id or cached_id in known_ids:
+            continue
+        known_ids.add(cached_id)
+        third_party_items.append(cached_item)
+    return third_party_items
+
+
+def _collect_unseen_third_party(
+    session: ReadingSearchSession,
+    items: list[dict],
+    seen: set[str],
+    *,
+    base_api: str,
+    allowed_source_ids: set[str],
+) -> list[tuple[str, dict]]:
+    pending: list[tuple[str, dict]] = []
+    local_seen = set(seen)
+    for book_id, item in _remember_reading_items(
+        session,
+        items,
+        base_api=base_api,
+        allowed_source_ids=allowed_source_ids,
+    ):
+        if book_id in local_seen:
+            continue
+        local_seen.add(book_id)
+        pending.append((book_id, item))
+    return pending
+
+
+def _cancel_timed_out_search(search_service: Any, job_id: str) -> None:
+    cancel = getattr(search_service, "cancel_job", None)
+    if not callable(cancel):
+        return
+    try:
+        cancel(job_id)
+    except Exception:
+        logger.debug("Reading search deadline cancel failed", exc_info=True)
+
+
+async def _next_follow_page_items(
+    session: ReadingSearchSession,
+    *,
+    base_api: str,
+    user_id: str,
+    search_service: Any,
+    allowed_source_ids: set[str],
+    follow_wait: int,
+    keyword: str = "",
+) -> tuple[list[str], list[dict], str]:
+    selected_ids: list[str] = []
+    selected_items: list[dict] = []
+    seen: set[str] = set(session.emitted_ids)
+    status_hint = ""
+
+    local_pool: list[dict] = []
+    known_aggregate_ids: list[str] = []
+    for book_id in session.local_pool_ids:
+        if book_id in seen:
+            continue
+        item = session.items_by_id.get(book_id)
+        if not isinstance(item, dict):
+            continue
+        aggregate_book_id = str(item.get("aggregateBookId") or "").strip()
+        if aggregate_book_id:
+            known_aggregate_ids.append(aggregate_book_id)
+        local_pool.append(item)
+
+    hidden_aggregate_ids: set[str] = set()
+    if known_aggregate_ids:
+        visible_ids = _visible_library_book_ids(known_aggregate_ids)
+        hidden_aggregate_ids = {
+            value for value in known_aggregate_ids if value not in visible_ids
+        }
+    local_pool = [
+        item
+        for item in local_pool
+        if str(item.get("aggregateBookId") or "").strip() not in hidden_aggregate_ids
+    ]
+    # A merged page never advances a cursor: every local row that page one did
+    # not emit stays in the pool and is ranked again for this page.
+    session.local_cursor = 0
+
+    third_party_pool: list[dict] = []
+    seen_third_ids: set[str] = set()
+    for book_id, item in list(session.items_by_id.items()):
+        if book_id in seen:
+            continue
+        if str(item.get("sourceId") or "") == VIRTUAL_SOURCE_ID:
+            continue
+        if str(item.get("sourceId") or "") not in allowed_source_ids:
+            continue
+        third_party_pool.append(item)
+        seen_third_ids.add(book_id)
+
+    if (
+        len(local_pool) + len(third_party_pool) < _READING_SEARCH_PAGE_SIZE
+        and session.job_id
+    ):
+        timed_out = bool(
+            session.started_at
+            and (_reading_search_now() - session.started_at) * 1000
+            >= _READING_SEARCH_TIMEOUT_MS
+        )
+        if timed_out:
+            status_hint = "timed_out"
+            status = _search_session_status(search_service, session.job_id)
+            if status and status not in _TERMINAL_SEARCH_STATUSES:
+                _cancel_timed_out_search(search_service, session.job_id)
+            third_party_items, _snapshot = _third_party_snapshot_items(
+                search_service, session.job_id, base_api=base_api
+            )
+            pending = _collect_unseen_third_party(
+                session,
+                third_party_items,
+                seen,
+                base_api=base_api,
+                allowed_source_ids=allowed_source_ids,
+            )
+        else:
+            third_party_items, _snapshot = _third_party_snapshot_items(
+                search_service, session.job_id, base_api=base_api
+            )
+            pending = _collect_unseen_third_party(
+                session,
+                third_party_items,
+                seen,
+                base_api=base_api,
+                allowed_source_ids=allowed_source_ids,
+            )
+            if not local_pool and not third_party_pool and not pending:
+                status = _search_session_status(search_service, session.job_id)
+                if status and status not in _TERMINAL_SEARCH_STATUSES:
+                    await _wait_for_legado_search(
+                        search_service,
+                        session.job_id,
+                        follow_wait,
+                        stop_on_first_result=True,
+                        known_book_ids=seen,
+                        base_api=base_api,
+                        allowed_source_ids=allowed_source_ids,
+                    )
+                    third_party_items, _snapshot = _third_party_snapshot_items(
+                        search_service, session.job_id, base_api=base_api
+                    )
+                    pending = _collect_unseen_third_party(
+                        session,
+                        third_party_items,
+                        seen,
+                        base_api=base_api,
+                        allowed_source_ids=allowed_source_ids,
+                    )
+        for book_id, item in pending:
+            if book_id in seen or book_id in seen_third_ids:
+                continue
+            third_party_pool.append(item)
+            seen_third_ids.add(book_id)
+
+    keyword_text = str(keyword or session.keyword or "")
+    remaining_tier4 = max(
+        0, MAX_TIER4_AUTHOR_PARTIAL_ITEMS - session.emitted_tier4_count
+    )
+    ranked_local = rank_reading_items(
+        local_pool,
+        keyword_text,
+        subscribed_book_ids=session.subscribed_book_ids,
+        max_tier4=remaining_tier4,
+        drop_unmatched=False,
+    )
+    local_tier4 = count_tier4_items(ranked_local, keyword_text)
+    ranked_third = rank_reading_items(
+        third_party_pool,
+        keyword_text,
+        subscribed_book_ids=session.subscribed_book_ids,
+        max_tier4=max(0, remaining_tier4 - local_tier4),
+        drop_unmatched=False,
+    )
+    selected_items = (ranked_local + ranked_third)[:_READING_SEARCH_PAGE_SIZE]
+    selected_ids = [str(item.get("bookId") or "") for item in selected_items]
+    session.emitted_tier4_count += count_tier4_items(selected_items, keyword_text)
+    return selected_ids, selected_items, status_hint
+
+
+def _replay_follow_page(
+    session: ReadingSearchSession,
+    page: int,
+    *,
+    keyword: str,
+    base_api: str,
+    user_id: str,
+    allowed_source_ids: set[str],
+    search_service: Any,
+) -> dict:
+    raw_items = _replay_page_items(
+        session, page, base_api=base_api, allowed_source_ids=allowed_source_ids
+    )
+    snapshot = _reading_session_snapshot(session, search_service)
+    snapshot["liveSearchPending"] = bool(snapshot.get("liveSearchPending")) and bool(
+        raw_items
+    )
+    return _legado_search_payload(
+        keyword=keyword,
+        page=page,
+        base_api=base_api,
+        user_id=user_id,
+        allowed_source_ids=allowed_source_ids,
+        snapshot=snapshot,
+        library_items=raw_items,
+        third_party_items=[],
+    )
+
+
+async def _legado_search_follow_page(
+    *,
+    keyword: str,
+    page: int,
+    base_api: str,
+    user_id: str,
+    progress_key: str,
+    search_service: Any,
+    allowed_source_ids: set[str],
+    follow_wait: int,
+) -> dict:
+    now = _reading_search_now()
+    session = _load_reading_session(progress_key)
+    if session is None or not _reading_session_usable(session, user_id=user_id):
+        return _empty_reading_search_page(
+            keyword=keyword,
+            page=page,
+            base_api=base_api,
+            user_id=user_id,
+            allowed_source_ids=allowed_source_ids,
+        )
+    if session.expires_at and now >= session.expires_at:
+        return _empty_reading_search_page(
+            keyword=keyword,
+            page=page,
+            base_api=base_api,
+            user_id=user_id,
+            allowed_source_ids=allowed_source_ids,
+        )
+    if page in session.pages:
+        return _replay_follow_page(
+            session,
+            page,
+            keyword=keyword,
+            base_api=base_api,
+            user_id=user_id,
+            allowed_source_ids=allowed_source_ids,
+            search_service=search_service,
+        )
+
+    selected_ids: list[str] = []
+    selected_items: list[dict] = []
+    status_hint = ""
+    lock = _page_lock(session, page)
+    try:
+        async with lock:
+            session = _load_reading_session(progress_key) or session
+            if page in session.pages:
+                return _replay_follow_page(
+                    session,
+                    page,
+                    keyword=keyword,
+                    base_api=base_api,
+                    user_id=user_id,
+                    allowed_source_ids=allowed_source_ids,
+                    search_service=search_service,
+                )
+            generation = session.generation
+            selected_ids, selected_items, status_hint = await _next_follow_page_items(
+                session,
+                base_api=base_api,
+                user_id=user_id,
+                search_service=search_service,
+                allowed_source_ids=allowed_source_ids,
+                follow_wait=follow_wait,
+                keyword=keyword,
+            )
+            current = _load_reading_session(progress_key)
+            if current is None or current.generation != generation:
+                # A page1 retry opened a new generation while this page was
+                # waiting; the old pool must not be fixed as the new page.
+                return _empty_reading_search_page(
+                    keyword=keyword,
+                    page=page,
+                    base_api=base_api,
+                    user_id=user_id,
+                    allowed_source_ids=allowed_source_ids,
+                )
+            session.pages[page] = selected_ids
+            session.emitted_ids.update(selected_ids)
+            _store_reading_session(progress_key, session)
+    except RuntimeError:
+        # Defensive fallback: a page lock created by another event loop must
+        # never deadlock this request.
+        logger.debug("Reading search page lock loop mismatch", exc_info=True)
+        session = _load_reading_session(progress_key) or session
+        if page in session.pages:
+            return _replay_follow_page(
+                session,
+                page,
+                keyword=keyword,
+                base_api=base_api,
+                user_id=user_id,
+                allowed_source_ids=allowed_source_ids,
+                search_service=search_service,
+            )
+        generation = session.generation
+        selected_ids, selected_items, status_hint = await _next_follow_page_items(
+            session,
+            base_api=base_api,
+            user_id=user_id,
+            search_service=search_service,
+            allowed_source_ids=allowed_source_ids,
+            follow_wait=follow_wait,
+            keyword=keyword,
+        )
+        current = _load_reading_session(progress_key)
+        if current is not None and current.generation == generation:
+            session.pages[page] = selected_ids
+            session.emitted_ids.update(selected_ids)
+            _store_reading_session(progress_key, session)
+
+    snapshot = _reading_session_snapshot(
+        session, search_service, status_hint=status_hint
+    )
+    snapshot["liveSearchPending"] = bool(snapshot.get("liveSearchPending")) and bool(
+        selected_items
+    )
+    return _legado_search_payload(
+        keyword=keyword,
+        page=page,
+        base_api=base_api,
+        user_id=user_id,
+        allowed_source_ids=allowed_source_ids,
+        snapshot=snapshot,
+        library_items=selected_items,
+        third_party_items=[],
+    )
+
+
 async def _legado_search_response(
     *,
     keyword: str,
@@ -1178,22 +2494,19 @@ async def _legado_search_response(
     base_api: str,
     user_id: str,
 ) -> dict:
-    """Progressive Legado search via page flips.
+    """Progressive Legado search over one stable, unified result pool.
 
-    page=1: library/aggregate first + short wait for first third-party hits.
-    page=2+: reuse the same job, short-wait for *new* third-party hits only.
-    Job hard-stops at 120s from page1 start.
+    page=1 freezes a local shared-book pool and merges first third-party hits;
+    page>=2 continues the same fixed pool (20 rows per page) and replays an
+    already-fixed page instead of re-emitting or backfilling.
     """
     if not keyword.strip():
-        return _legado_search_payload(
+        return _empty_reading_search_page(
             keyword=keyword,
             page=page,
             base_api=base_api,
             user_id=user_id,
             allowed_source_ids=set(),
-            snapshot={},
-            library_items=[],
-            third_party_items=[],
         )
 
     search_service = _get_legado_search_service()
@@ -1201,213 +2514,38 @@ async def _legado_search_response(
     allowed_source_ids = set(source_ids)
     lane = reading_network_lane(base_api)
     search_mode = _legado_search_mode_for_lane(lane)
-
-    # Library only on page 1 so later pages can continue with remote-only batches.
-    library_items = _collect_library_search_items(
-        keyword=keyword,
-        page=page,
-        base_api=base_api,
-        user_id=user_id,
-    )
-
-    if not source_ids:
-        return _legado_search_payload(
-            keyword=keyword,
-            page=page,
-            base_api=base_api,
-            user_id=user_id,
-            allowed_source_ids=allowed_source_ids,
-            library_items=library_items,
-            third_party_items=[],
-        )
-
     progress_key = _progress_key(user_id, keyword, lane=lane)
+
     page1_wait = _READING_SEARCH_PAGE1_WAIT_MS
     follow_wait = _READING_SEARCH_FOLLOW_WAIT_MS
     if wait_ms > 0:
-        # Optional override: apply to this page's short wait only.
-        if page <= 1:
-            page1_wait = wait_ms
-        else:
-            follow_wait = wait_ms
+        # Optional override: only ever tightens this page's short wait.
+        page1_wait = min(_READING_SEARCH_PAGE1_WAIT_MS, wait_ms)
+        follow_wait = min(_READING_SEARCH_FOLLOW_WAIT_MS, wait_ms)
 
     try:
         if page <= 1:
-            job = search_service.create_job(
+            return await _legado_search_page_one(
                 keyword=keyword,
-                page=1,
+                base_api=base_api,
+                user_id=user_id,
+                lane=lane,
+                progress_key=progress_key,
+                search_service=search_service,
                 source_ids=source_ids,
+                allowed_source_ids=allowed_source_ids,
                 search_mode=search_mode,
+                page1_wait=page1_wait,
             )
-            _remember_legado_search_owner(job.job_id, user_id)
-            with _legado_search_progress_lock:
-                _legado_search_progress[progress_key] = {
-                    "job_id": job.job_id,
-                    "started_at": time.time(),
-                    "emitted_ids": set(),
-                }
-            deadline_task = asyncio.create_task(
-                _enforce_legado_search_deadline(
-                    search_service, job.job_id, _READING_SEARCH_TIMEOUT_MS
-                )
-            )
-            _track_legado_deadline_task(deadline_task)
-
-            await _wait_for_legado_search(
-                search_service,
-                job.job_id,
-                page1_wait,
-                stop_on_first_result=True,
-                known_book_ids=set(),
-                base_api=base_api,
-                allowed_source_ids=allowed_source_ids,
-            )
-            third_party_all, snapshot = _third_party_snapshot_items(
-                search_service, job.job_id, base_api=base_api
-            )
-            batch = third_party_all
-            emitted: set[str] = set()
-            for item in batch:
-                book_id = _item_book_id(
-                    item, base_api=base_api, allowed_source_ids=allowed_source_ids
-                )
-                if book_id:
-                    emitted.add(book_id)
-            with _legado_search_progress_lock:
-                state = _legado_search_progress.get(progress_key)
-                if state and state.get("job_id") == job.job_id:
-                    state["emitted_ids"] = emitted
-
-            session = search_service.get_session(job.job_id)
-            pending = bool(
-                session is not None and session.status not in _TERMINAL_SEARCH_STATUSES
-            )
-            if isinstance(snapshot, dict):
-                snapshot = {
-                    **snapshot,
-                    "jobId": job.job_id,
-                    "status": (
-                        str(session.status) if session is not None else str(snapshot.get("status") or "running")
-                    ),
-                    "liveSearchPending": pending,
-                }
-            else:
-                snapshot = {
-                    "jobId": job.job_id,
-                    "status": "running" if pending else "completed",
-                    "liveSearchPending": pending,
-                }
-
-            return _legado_search_payload(
-                keyword=keyword,
-                page=page,
-                base_api=base_api,
-                user_id=user_id,
-                allowed_source_ids=allowed_source_ids,
-                snapshot=snapshot,
-                library_items=library_items,
-                third_party_items=batch,
-            )
-
-        # page >= 2: continue the same job, return only *new* third-party hits.
-        with _legado_search_progress_lock:
-            state = dict(_legado_search_progress.get(progress_key) or {})
-        job_id = str(state.get("job_id") or "")
-        started_at = float(state.get("started_at") or 0)
-        emitted_ids: set[str] = set(state.get("emitted_ids") or set())
-
-        if not job_id or not _owns_legado_search(job_id, user_id):
-            return _legado_search_payload(
-                keyword=keyword,
-                page=page,
-                base_api=base_api,
-                user_id=user_id,
-                allowed_source_ids=allowed_source_ids,
-                library_items=[],
-                third_party_items=[],
-                snapshot={"jobId": "", "status": "completed", "liveSearchPending": False},
-            )
-
-        # Job hard deadline (page flips must not exceed overall budget).
-        if started_at and (time.time() - started_at) * 1000 >= _READING_SEARCH_TIMEOUT_MS:
-            session = search_service.get_session(job_id)
-            if session is not None and session.status not in _TERMINAL_SEARCH_STATUSES:
-                search_service.cancel_job(job_id)
-            return _legado_search_payload(
-                keyword=keyword,
-                page=page,
-                base_api=base_api,
-                user_id=user_id,
-                allowed_source_ids=allowed_source_ids,
-                library_items=[],
-                third_party_items=[],
-                snapshot={
-                    "jobId": job_id,
-                    "status": "timed_out",
-                    "liveSearchPending": False,
-                },
-            )
-
-        await _wait_for_legado_search(
-            search_service,
-            job_id,
-            follow_wait,
-            stop_on_first_result=True,
-            known_book_ids=emitted_ids,
-            base_api=base_api,
-            allowed_source_ids=allowed_source_ids,
-        )
-        third_party_all, snapshot = _third_party_snapshot_items(
-            search_service, job_id, base_api=base_api
-        )
-        batch = []
-        new_emitted = set(emitted_ids)
-        for item in third_party_all:
-            book_id = _item_book_id(
-                item, base_api=base_api, allowed_source_ids=allowed_source_ids
-            )
-            if not book_id or book_id in emitted_ids:
-                continue
-            batch.append(item)
-            new_emitted.add(book_id)
-        with _legado_search_progress_lock:
-            state_now = _legado_search_progress.get(progress_key)
-            if state_now and state_now.get("job_id") == job_id:
-                state_now["emitted_ids"] = new_emitted
-
-        session = search_service.get_session(job_id)
-        pending = bool(
-            session is not None and session.status not in _TERMINAL_SEARCH_STATUSES
-        )
-        # If still running but this page has no new items, return empty so Legado
-        # stops paging — only after we already waited follow_wait for growth.
-        if isinstance(snapshot, dict):
-            snapshot = {
-                **snapshot,
-                "jobId": job_id,
-                "status": (
-                    str(session.status)
-                    if session is not None
-                    else str(snapshot.get("status") or "completed")
-                ),
-                "liveSearchPending": pending and bool(batch),
-            }
-        else:
-            snapshot = {
-                "jobId": job_id,
-                "status": "running" if pending else "completed",
-                "liveSearchPending": pending and bool(batch),
-            }
-
-        return _legado_search_payload(
+        return await _legado_search_follow_page(
             keyword=keyword,
             page=page,
             base_api=base_api,
             user_id=user_id,
+            progress_key=progress_key,
+            search_service=search_service,
             allowed_source_ids=allowed_source_ids,
-            snapshot=snapshot,
-            library_items=[],
-            third_party_items=batch,
+            follow_wait=follow_wait,
         )
     except Exception:
         logger.exception("Reading third-party search failed")
@@ -1417,7 +2555,7 @@ async def _legado_search_response(
             base_api=base_api,
             user_id=user_id,
             allowed_source_ids=allowed_source_ids,
-            library_items=library_items if page <= 1 else [],
+            library_items=[],
             third_party_items=[],
             snapshot={"status": "failed", "liveSearchPending": False},
         )
@@ -1435,8 +2573,14 @@ async def get_legado_search_status(request: Request, job_id: str) -> dict:
         search_service = _get_legado_search_service()
         snapshot = search_service.session_snapshot(
             job_id,
-            base_api=get_public_base_url(request),
-            include_official_sources=False,
+            **_filter_supported_kwargs(
+                search_service.session_snapshot,
+                {
+                    "base_api": get_public_base_url(request),
+                    "include_official_sources": False,
+                    "reading_author_match": True,
+                },
+            ),
         )
         if snapshot is None:
             raise HTTPException(status_code=404, detail="搜索任务不存在")

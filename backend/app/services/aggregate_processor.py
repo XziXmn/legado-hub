@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -61,6 +62,7 @@ from app.services.shared_book_runtime import (
     SharedBookStage3DeferredItem,
 )
 from app.services.shared_book_storage import SharedBookStorage
+from app.services.aggregation_audit import is_synthetic_source_chapter_id
 from app.services.library_books import library_books_service
 
 DEFAULT_WORKFLOW = DEFAULT_CONTENT_WORKFLOW
@@ -367,6 +369,10 @@ class AggregateProcessor:
             settings["aiEnabled"] = bool(per_book["aiAggregateEnabled"])
         if "aiPurifyEnabled" in per_book:
             settings["blockedWordRepair"] = bool(per_book["aiPurifyEnabled"])
+        if "sourceCandidateLimit" in per_book:
+            settings["sourceCandidateLimit"] = max(
+                0, int(per_book["sourceCandidateLimit"] or 0)
+            )
         return settings
 
     def processing_enabled(self, aggregate_book_id: str = "") -> bool:
@@ -890,7 +896,8 @@ class AggregateProcessor:
             chapters = conn.execute(
                 """
                 SELECT chapter_id, chapter_index, title, status, source_word_count,
-                       primary_source_chapter_url, preview_only, source_alignment_json
+                       primary_source_chapter_url, preview_only, source_alignment_json,
+                       manual_supplement, source_chapter_id
                 FROM aggregate_chapter_tasks
                 WHERE aggregate_book_id = ?
                 ORDER BY chapter_index ASC
@@ -904,8 +911,17 @@ class AggregateProcessor:
             (int(snapshot[0] or 0), str(snapshot[1] or "")): str(snapshot[7] or "")
             for snapshot in snapshots
         }
+        conflict_indexes = self._position_conflict_indexes(aggregate_book_id)
+        manual_indexes = {
+            int(chapter[1] or 0) for chapter in chapters if bool(chapter[8])
+        }
 
         for snapshot in snapshots:
+            snapshot_index = int(snapshot[0] or 0)
+            if snapshot_index in manual_indexes or snapshot_index in conflict_indexes:
+                # Rebuilding must not touch manual bodies or conflicted positions:
+                # their snapshots, files and audit trail stay untouched.
+                continue
             self._save_source_snapshot(
                 aggregate_book_id=aggregate_book_id,
                 chapter_index=int(snapshot[0] or 0),
@@ -920,11 +936,28 @@ class AggregateProcessor:
 
         rewritten = 0
         invalidated = 0
+        preserved_manual = 0
+        skipped_conflict = 0
         for chapter in chapters:
             chapter_id = str(chapter[0] or "")
             chapter_index = int(chapter[1] or 0)
             title = str(chapter[2] or "")
             source_word_count = int(chapter[4] or 0)
+            source_chapter_id = str(chapter[9] or "")
+            if bool(chapter[8]):
+                preserved_manual += 1
+                continue
+            if chapter_index in conflict_indexes:
+                skipped_conflict += 1
+                self._log_write_blocked(
+                    aggregate_book_id=aggregate_book_id,
+                    chapter_id=chapter_id,
+                    chapter_index=chapter_index,
+                    title=title,
+                    reason="position_conflict",
+                    source_chapter_id=source_chapter_id,
+                )
+                continue
             official_content = self._load_source_snapshot_content(
                 aggregate_book_id=aggregate_book_id,
                 chapter_index=chapter_index,
@@ -993,7 +1026,7 @@ class AggregateProcessor:
                     )
                     invalidated += 1
                     continue
-            self._write_chapter_result(
+            write_result = self._write_chapter_result(
                 chapter_id=chapter_id,
                 aggregate_book_id=aggregate_book_id,
                 title=title,
@@ -1005,7 +1038,15 @@ class AggregateProcessor:
                 source_word_count=source_word_count,
                 primary_source_chapter_url=str(chapter[5] or ""),
                 preview_only=preview_only,
+                expected_source_chapter_id=source_chapter_id,
+                source_chapter_id=source_chapter_id,
             )
+            if not write_result.get("written"):
+                if write_result.get("reason") == "manual_protected":
+                    preserved_manual += 1
+                else:
+                    skipped_conflict += 1
+                continue
             rewritten += 1
         self._refresh_shared_book_state(aggregate_book_id)
         return {
@@ -1016,7 +1057,37 @@ class AggregateProcessor:
             "rewrittenChapters": rewritten,
             "skippedChapters": invalidated,
             "invalidatedChapters": invalidated,
+            "preservedManualChapters": preserved_manual,
+            "skippedConflictChapters": skipped_conflict,
         }
+
+    async def aggregate_local_only(
+        self,
+        aggregate_book_id: str,
+        chapter_ids: list[str] | None = None,
+        *,
+        apply_publish: bool = True,
+        use_versioned_publication: bool = False,
+        lease: Any = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Recompute chapters from already-captured local inputs only.
+
+        Unlike ``_process_chapter`` this path never builds a catalog, never
+        dispatches a plugin request and never waits on the network. A dry run
+        (``apply_publish=False``) returns the same decisions without writing.
+        """
+        from app.services.local_aggregator import LocalAggregator
+
+        aggregator = LocalAggregator(self)
+        return await aggregator.aggregate_book(
+            aggregate_book_id,
+            chapter_ids,
+            apply_publish=apply_publish,
+            use_versioned_publication=use_versioned_publication,
+            lease=lease,
+            limit=limit,
+        )
 
     def _invalidate_rebuild_chapter(
         self,
@@ -1053,7 +1124,7 @@ class AggregateProcessor:
                     last_error_code = 'rebuild_missing_official_anchor',
                     retry_count = 0, preview_retry_count = 0,
                     next_retry_time = ?, last_processed_at = ?, updated_at = ?
-                WHERE chapter_id = ?
+                WHERE chapter_id = ? AND COALESCE(manual_supplement, 0) = 0
                 """,
                 (
                     json.dumps(alignment, ensure_ascii=False),
@@ -1084,6 +1155,11 @@ class AggregateProcessor:
                 "title": title,
                 "file": None,
                 "status": "failed",
+                "previewOnly": False,
+                "proofreadComplete": False,
+                "publishVersion": 0,
+                "finalContentHash": "",
+                "contentLength": 0,
             },
             chapter_trace={},
         )
@@ -1147,7 +1223,9 @@ class AggregateProcessor:
             catalog = BookCatalog()
             try:
                 detail = await catalog.book_detail(primary_book_id)
-                toc = await catalog.toc(primary_book_id)
+                toc = await self._call_catalog_toc(
+                    catalog, primary_book_id, detail=detail
+                )
             except Exception as toc_exc:
                 return self._handle_toc_fetch_failure(aggregate_book_id, toc_exc, next_check)
             toc_error = self._toc_fetch_error_message(toc)
@@ -1348,6 +1426,32 @@ class AggregateProcessor:
             "nextCheckTime": next_check,
             "tocFetchFailed": True,
         }
+
+    @staticmethod
+    async def _call_catalog_toc(
+        catalog: Any,
+        book_id: str,
+        *,
+        detail: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Call ``catalog.toc`` with an optional ``detail`` hint.
+
+        ``detail`` is only an optimisation that lets ``BookCatalog`` skip a
+        duplicate ``book_detail`` round-trip. Older or duck-typed catalogs do
+        not accept it, so the keyword is passed only when the callable
+        advertises support.
+        """
+        toc_fn = catalog.toc
+        try:
+            params = inspect.signature(toc_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_detail = "detail" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if accepts_detail:
+            return await toc_fn(book_id, detail=detail)
+        return await toc_fn(book_id)
 
     async def _ensure_candidate_sources_for_book(
         self,
@@ -1925,7 +2029,9 @@ class AggregateProcessor:
                 report_progress(processed, chapter_index, title)
                 continue
             matched += 1
-            if self._source_snapshot_exists(aggregate_book_id, chapter_index, source_id):
+            if self._source_snapshot_exists(
+                aggregate_book_id, chapter_index, source_id, source_book_id=source_book_id
+            ):
                 report_progress(processed, chapter_index, title)
                 continue
             candidate_chapter_id = str(candidate.get("chapterId", "") or "")
@@ -1940,7 +2046,12 @@ class AggregateProcessor:
                     aggregate_book_id=aggregate_book_id,
                     source_id=source_id,
                 ):
-                    if self._source_snapshot_exists(aggregate_book_id, chapter_index, source_id):
+                    if self._source_snapshot_exists(
+                        aggregate_book_id,
+                        chapter_index,
+                        source_id,
+                        source_book_id=source_book_id,
+                    ):
                         report_progress(processed, chapter_index, title)
                         continue
                     result = await catalog.chapter(candidate_chapter_id)
@@ -2039,13 +2150,145 @@ class AggregateProcessor:
         )
         return matches[0] if matches else None
 
-    def _source_snapshot_exists(self, aggregate_book_id: str, chapter_index: int, source_id: str) -> bool:
+    def _active_source_book_id_map(self, aggregate_book_id: str) -> dict[str, str]:
+        """Return enabled ``source_id -> source_book_id`` mappings for one book.
+
+        A snapshot is only reusable while the source still maps to the same
+        source-side book. A mirror that re-pointed the source id to another book
+        must not keep serving the previous book's body at the same position.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT source_id, source_book_id
+                FROM aggregate_book_sources
+                WHERE aggregate_book_id = ? AND enabled = 1 AND source_book_id <> ''
+                ORDER BY CASE role WHEN 'primary' THEN 0 ELSE 1 END, source_id ASC
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+        mapping: dict[str, str] = {}
+        for row in rows:
+            source_id = str(row[0] or "").strip()
+            source_book_id = str(row[1] or "").strip()
+            if source_id and source_book_id:
+                mapping.setdefault(source_id, source_book_id)
+        return mapping
+
+    def _is_synthetic_source_chapter_id(
+        self, aggregate_book_id: str, source_chapter_id: str
+    ) -> bool:
+        """True when the id was synthesised from aggregate position only."""
+        return is_synthetic_source_chapter_id(aggregate_book_id, source_chapter_id)
+
+    def _position_conflict_indexes(self, aggregate_book_id: str) -> set[int]:
+        """Return chapter positions currently claimed by more than one task."""
+        if not aggregate_book_id:
+            return set()
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT chapter_index
+                FROM aggregate_chapter_tasks
+                WHERE aggregate_book_id = ? AND chapter_index IS NOT NULL AND chapter_index > 0
+                GROUP BY chapter_index
+                HAVING COUNT(*) > 1
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+        return {int(row[0] or 0) for row in rows}
+
+    def _validate_target_chapter_identity(
+        self,
+        *,
+        aggregate_book_id: str,
+        chapter_id: str,
+        chapter_index: int | None,
+        source_chapter_id: str = "",
+        allow_manual_override: bool = False,
+    ) -> dict[str, Any]:
+        """Check that the target task still owns the requested identity.
+
+        Returns ``{"ok": bool, "reason": str, "sourceChapterId": str}``. The
+        stored ``source_chapter_id`` is authoritative; a request that disagrees
+        with it, or whose position is shared with another task, must not write.
+        """
+        result: dict[str, Any] = {"ok": True, "reason": "", "sourceChapterId": ""}
+        if not aggregate_book_id or not chapter_id:
+            result.update(ok=False, reason="missing_identity")
+            return result
+        requested_source_chapter_id = str(source_chapter_id or "").strip()
+        requested_index = int(chapter_index or 0)
         with self._conn() as conn:
             row = conn.execute(
-                """SELECT 1 FROM aggregate_source_snapshots
-                   WHERE aggregate_book_id = ? AND chapter_index = ? AND source_id = ?""",
-                (aggregate_book_id, chapter_index, source_id),
+                """
+                SELECT manual_supplement, source_chapter_id, chapter_index
+                FROM aggregate_chapter_tasks
+                WHERE chapter_id = ? AND aggregate_book_id = ?
+                """,
+                (chapter_id, aggregate_book_id),
             ).fetchone()
+            if row is None:
+                result.update(ok=False, reason="chapter_not_found")
+                return result
+            manual = bool(row[0])
+            stored_source_chapter_id = str(row[1] or "").strip()
+            stored_index = int(row[2] or 0)
+            effective_index = requested_index or stored_index
+            conflict_count = 0
+            if effective_index > 0:
+                count_row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM aggregate_chapter_tasks
+                    WHERE aggregate_book_id = ? AND chapter_index = ?
+                    """,
+                    (aggregate_book_id, effective_index),
+                ).fetchone()
+                conflict_count = int((count_row[0] if count_row else 0) or 0)
+        result["sourceChapterId"] = stored_source_chapter_id
+        if manual and not allow_manual_override:
+            result.update(ok=False, reason="manual_protected")
+            return result
+        if conflict_count > 1 and not allow_manual_override:
+            result.update(ok=False, reason="position_conflict")
+            return result
+        if stored_source_chapter_id and self._is_synthetic_source_chapter_id(
+            aggregate_book_id, stored_source_chapter_id
+        ) and not allow_manual_override:
+            result.update(ok=False, reason="synthetic_identity")
+            return result
+        if requested_source_chapter_id and self._is_synthetic_source_chapter_id(
+            aggregate_book_id, requested_source_chapter_id
+        ) and not allow_manual_override:
+            result.update(ok=False, reason="synthetic_identity")
+            return result
+        if (
+            requested_source_chapter_id
+            and stored_source_chapter_id
+            and requested_source_chapter_id != stored_source_chapter_id
+        ):
+            result.update(ok=False, reason="identity_mismatch")
+            return result
+        return result
+
+    def _source_snapshot_exists(
+        self,
+        aggregate_book_id: str,
+        chapter_index: int,
+        source_id: str,
+        *,
+        source_book_id: str = "",
+    ) -> bool:
+        query = (
+            "SELECT 1 FROM aggregate_source_snapshots "
+            "WHERE aggregate_book_id = ? AND chapter_index = ? AND source_id = ?"
+        )
+        params: list[Any] = [aggregate_book_id, chapter_index, source_id]
+        if str(source_book_id or "").strip():
+            query += " AND source_book_id = ?"
+            params.append(str(source_book_id).strip())
+        with self._conn() as conn:
+            row = conn.execute(query, tuple(params)).fetchone()
         return row is not None
 
     def _source_snapshot_count(self, aggregate_book_id: str, source_id: str) -> int:
@@ -2575,7 +2818,13 @@ class AggregateProcessor:
             "ratio": 0.0, "lowerBound": WORD_COUNT_TOLERANCE_LOWER,
             "upperBound": WORD_COUNT_TOLERANCE_UPPER, "enforced": enforce,
         }
+        from app.services.aggregate_alignment import build_word_count_diagnostics
+
         if not official_word_count or official_word_count <= 0:
+            result["wordCountDiagnostics"] = build_word_count_diagnostics(
+                content,
+                official_word_count=0,
+            )
             return result
         actual = len((content or "").replace("\n", "").replace(" ", "").replace("\r", ""))
         expected = official_word_count
@@ -2607,6 +2856,11 @@ class AggregateProcessor:
                 result["passed"] = False
             else:
                 result["passed"] = True
+        result["wordCountDiagnostics"] = build_word_count_diagnostics(
+            content,
+            official_word_count=expected,
+            reject_gate="" if passed else "word_count_out_of_tolerance",
+        )
         return result
 
     async def _process_chapter(self, catalog, chapter: dict) -> dict:
@@ -2622,10 +2876,36 @@ class AggregateProcessor:
         )
 
         chapter_id = chapter["chapterId"]
-        source_chapter_id = chapter.get("sourceChapterId") or chapter_id
+        raw_source_chapter_id = str(chapter.get("sourceChapterId") or "").strip()
+        source_chapter_id = raw_source_chapter_id or chapter_id
         aggregate_book_id = chapter.get("aggregateBookId", "")
         title = chapter.get("title", "")
         chapter_index = chapter.get("chapterIndex")
+        allow_overwrite_manual = bool(chapter.get("allowOverwriteManual"))
+        enforce_active_book = bool(chapter.get("enforceActiveBook", True))
+
+        identity = self._validate_target_chapter_identity(
+            aggregate_book_id=aggregate_book_id,
+            chapter_id=chapter_id,
+            chapter_index=chapter_index,
+            source_chapter_id=raw_source_chapter_id,
+            allow_manual_override=allow_overwrite_manual,
+        )
+        if not identity.get("ok"):
+            self._log_write_blocked(
+                aggregate_book_id=aggregate_book_id,
+                chapter_id=chapter_id,
+                chapter_index=chapter_index,
+                title=title,
+                reason=str(identity.get("reason") or "identity_conflict"),
+                source_chapter_id=raw_source_chapter_id,
+            )
+            return {
+                "chapterId": chapter_id,
+                "success": False,
+                "skipped": True,
+                "reason": str(identity.get("reason") or "identity_conflict"),
+            }
 
         payload = self._load_aggregate_payload(aggregate_book_id)
         primary_source_id = payload.get("primarySourceId", "")
@@ -2825,7 +3105,7 @@ class AggregateProcessor:
                                 "contentLength": len(purified_short or ""),
                             },
                         )
-                        self._write_chapter_result(
+                        short_write = self._write_chapter_result(
                             chapter_id=chapter_id, aggregate_book_id=aggregate_book_id,
                             title=title, chapter_index=chapter_index,
                             status="fallback", content=purified_short,
@@ -2833,7 +3113,18 @@ class AggregateProcessor:
                             fallback_source_id=primary_source_id,
                             source_word_count=source_word_count,
                             primary_source_chapter_url=primary_source_chapter_url,
+                            source_chapter_id=raw_source_chapter_id,
+                            expected_source_chapter_id=raw_source_chapter_id,
+                            allow_overwrite_manual=allow_overwrite_manual,
+                            enforce_active_book=enforce_active_book,
                         )
+                        if not short_write.get("written"):
+                            return {
+                                "chapterId": chapter_id,
+                                "success": False,
+                                "skipped": True,
+                                "reason": str(short_write.get("reason") or "identity_conflict"),
+                            }
                         return {"chapterId": chapter_id, "success": True,
                                 "contentLength": len(purified_short), "fallback": True}
                     raise ValueError("empty chapter content from all sources (no official baseline)")
@@ -2863,7 +3154,7 @@ class AggregateProcessor:
                         "contentLength": len(purified_preview or ""),
                     },
                 )
-                self._write_chapter_result(
+                preview_write = self._write_chapter_result(
                     chapter_id=chapter_id, aggregate_book_id=aggregate_book_id,
                     title=title, chapter_index=chapter_index,
                     status="fallback", content=purified_preview,
@@ -2872,7 +3163,18 @@ class AggregateProcessor:
                     source_word_count=source_word_count,
                     primary_source_chapter_url=primary_source_chapter_url,
                     preview_only=True,
+                    source_chapter_id=raw_source_chapter_id,
+                    expected_source_chapter_id=raw_source_chapter_id,
+                    allow_overwrite_manual=allow_overwrite_manual,
+                    enforce_active_book=enforce_active_book,
                 )
+                if not preview_write.get("written"):
+                    return {
+                        "chapterId": chapter_id,
+                        "success": False,
+                        "skipped": True,
+                        "reason": str(preview_write.get("reason") or "identity_conflict"),
+                    }
 
                 # Step 2: 遍历第三方候选源
                 self._log_chapter_step(
@@ -3019,6 +3321,9 @@ class AggregateProcessor:
         aggregate_book_id = chapter.get("aggregateBookId", "")
         title = chapter.get("title", "")
         chapter_index = chapter.get("chapterIndex")
+        source_chapter_id = str(chapter.get("sourceChapterId") or "").strip()
+        allow_overwrite_manual = bool(chapter.get("allowOverwriteManual"))
+        enforce_active_book = bool(chapter.get("enforceActiveBook", True))
 
         # Cross-source selection is the watermark defense: do not subsequently
         # delete prose by a phrase rule after that evidence-based choice.
@@ -3114,7 +3419,7 @@ class AggregateProcessor:
                 "lexiconRestored": lexicon_result.get("lexiconRestored"),
             },
         )
-        self._write_chapter_result(
+        write_result = self._write_chapter_result(
             chapter_id=chapter_id, aggregate_book_id=aggregate_book_id,
             title=title, chapter_index=chapter_index,
             status=status, content=selected_content,
@@ -3125,7 +3430,18 @@ class AggregateProcessor:
             word_count_validation=word_count_result,
             lexicon_result=lexicon_result,
             manual_meta=manual_meta,
+            source_chapter_id=source_chapter_id,
+            expected_source_chapter_id=source_chapter_id,
+            allow_overwrite_manual=allow_overwrite_manual,
+            enforce_active_book=enforce_active_book,
         )
+        if not write_result.get("written"):
+            return {
+                "chapterId": chapter_id,
+                "success": False,
+                "skipped": True,
+                "reason": str(write_result.get("reason") or "identity_conflict"),
+            }
         return {"chapterId": chapter_id, "success": True,
                 "contentLength": len(selected_content),
                 "fallback": bool(fallback_source_id)}
@@ -3142,6 +3458,8 @@ class AggregateProcessor:
         chapter_title: str,
         aggregate_book_id: str = "",
         chapter_index: int | None = None,
+        family_map: dict[str, str] | None = None,
+        suspected_correlated_sources: set[str] | None = None,
     ) -> dict[str, Any]:
         """Apply strict multi-source cleanup and roll it back if official gates regress."""
         from app.services.aggregate_alignment import align_candidate_chapter
@@ -3179,6 +3497,8 @@ class AggregateProcessor:
             comparison_candidates,
             selected_source_id=selected_source_id,
             chapter_title=chapter_title,
+            family_map=family_map,
+            suspected_correlated_sources=suspected_correlated_sources,
         )
         alignment_json = dict(selected_candidate.get("alignment_json") or {})
         alignment_json["majorityDeletionAllowed"] = int(audit.get("sourceCount", 0) or 0) >= 3
@@ -3291,6 +3611,11 @@ class AggregateProcessor:
                 primary_source_id=primary_source_id,
                 official_word_count=official_word_count,
             )
+
+        # One chapter, one immutable candidate set: reuse every pairwise
+        # similarity and sentence-order comparison across the expansion loop.
+        pair_cache: dict = {}
+        order_cache: dict = {}
 
         candidates = self._candidate_sources_from_payload(
             payload,
@@ -3481,6 +3806,7 @@ class AggregateProcessor:
                         source_id=cand_source_id,
                         expected_title=target_title,
                         source_chapter_id=cand_chapter_id,
+                        expected_source_book_id=cand_book_id,
                     )
                     cand_result: dict[str, Any] = {}
                     fetched_from_network = False
@@ -3694,6 +4020,8 @@ class AggregateProcessor:
                     accepted_candidates.append({
                         "content": cand_content,
                         "source_id": cand_source_id,
+                        "source_book_id": str(cand.get("bookId", "") or ""),
+                        "source_chapter_id": str(cand_chapter_id or ""),
                         "alignment_json": alignment_json,
                     })
                     if fetched_from_network:
@@ -3732,7 +4060,9 @@ class AggregateProcessor:
                     )
                     if len(accepted_candidates) >= CROSS_SOURCE_INITIAL_COMPARE_COUNT:
                         current_selection, current_consensus = self._select_consistent_candidate(
-                            accepted_candidates
+                            accepted_candidates,
+                            pair_cache=pair_cache,
+                            order_cache=order_cache,
                         )
                         if len(accepted_candidates) == CROSS_SOURCE_INITIAL_COMPARE_COUNT:
                             stable = self._has_stable_candidate_consensus(
@@ -3779,6 +4109,8 @@ class AggregateProcessor:
             selected_candidate, consensus = self._select_consistent_candidate(
                 accepted_candidates,
                 allow_degraded=len(accepted_candidates) in (1, 2),
+                pair_cache=pair_cache,
+                order_cache=order_cache,
             )
             if len(accepted_candidates) == 1 and selected_candidate:
                 consensus_mode = "single_source"
@@ -3803,7 +4135,7 @@ class AggregateProcessor:
                 "crossSourceAcceptedCount": len(accepted_candidates),
                 "crossSourceAttemptedCount": len(attempted_source_ids),
                 "crossSourceExpanded": expansion_started,
-                "majorityDeletionAllowed": len(accepted_candidates) >= 3,
+                "majorityDeletionAllowed": self._deletion_supported_by_families(consensus),
             })
             selected_candidate["alignment_json"] = alignment_json
             selected_candidate = self._apply_line_consensus_purification(
@@ -3816,6 +4148,7 @@ class AggregateProcessor:
                 chapter_title=target_title,
                 aggregate_book_id=aggregate_book_id,
                 chapter_index=target_index,
+                family_map=self._family_map_from_consensus(consensus),
             )
             self._log_chapter_step(
                 aggregate_book_id=aggregate_book_id,
@@ -3913,7 +4246,526 @@ class AggregateProcessor:
             chapter_id = encode_chapter_id(cand_source_id, str(matched_ch["chapterUrl"]))
         return chapter_id
 
-    async def scan_manual_candidates(self, catalog, chapter: dict[str, Any]) -> dict[str, Any]:
+    # ── manual candidates: local-only inputs ──────────────────────────
+
+    _MANUAL_LOCAL_VERSION_ORIGIN = "local_version"
+    _MANUAL_LOCAL_SNAPSHOT_ORIGIN = "local_snapshot"
+
+    def _manual_source_enabled(
+        self, conn: sqlite3.Connection, aggregate_book_id: str, source_id: str
+    ) -> bool:
+        """A source with no explicit row is allowed; an explicit disable is not."""
+        row = conn.execute(
+            """
+            SELECT enabled FROM aggregate_book_sources
+            WHERE aggregate_book_id = ? AND source_id = ?
+            ORDER BY CASE role WHEN 'primary' THEN 0 ELSE 1 END
+            LIMIT 1
+            """,
+            (aggregate_book_id, source_id),
+        ).fetchone()
+        return row is None or int(row[0] or 0) == 1
+
+    @staticmethod
+    def _read_local_version_body(path_text: str, expected_hash: str) -> str:
+        path = Path(str(path_text or ""))
+        if not path.is_file():
+            return ""
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return ""
+        expected = str(expected_hash or "").strip().lower()
+        if expected and hashlib.sha256(text.encode("utf-8")).hexdigest() != expected:
+            return ""
+        return text
+
+    def _local_manual_version_body(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        aggregate_book_id: str,
+        source_id: str,
+        source_book_id: str,
+        source_chapter_id: str,
+        version_id: str = "",
+    ) -> dict[str, Any]:
+        """Read one captured version body (hash verified) for a source chapter."""
+        if version_id:
+            row = conn.execute(
+                """
+                SELECT version_id, source_book_id, content_path, raw_content_hash,
+                       is_complete, last_seen_at
+                FROM source_chapter_versions
+                WHERE aggregate_book_id = ? AND source_id = ? AND version_id = ?
+                LIMIT 1
+                """,
+                (aggregate_book_id, source_id, version_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT version_id, source_book_id, content_path, raw_content_hash,
+                       is_complete, last_seen_at
+                FROM source_chapter_versions
+                WHERE aggregate_book_id = ? AND source_id = ?
+                  AND source_book_id = ? AND source_chapter_id = ?
+                ORDER BY is_complete DESC, last_seen_at DESC
+                LIMIT 1
+                """,
+                (aggregate_book_id, source_id, source_book_id, source_chapter_id),
+            ).fetchone()
+        if row is None:
+            return {}
+        body = self._read_local_version_body(str(row[2] or ""), str(row[3] or ""))
+        if not body.strip():
+            return {}
+        return {
+            "content": body,
+            "sourceBookId": str(row[1] or source_book_id or ""),
+            "versionId": str(row[0] or ""),
+            "isComplete": bool(row[4]),
+            "observedAt": str(row[5] or ""),
+            "origin": self._MANUAL_LOCAL_VERSION_ORIGIN,
+        }
+
+    def _local_manual_snapshot_body(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        aggregate_book_id: str,
+        chapter_index: int,
+        source_id: str,
+        source_chapter_id: str,
+    ) -> dict[str, Any]:
+        row = conn.execute(
+            """
+            SELECT source_book_id, title, clean_content, source_chapter_url, fetched_at
+            FROM aggregate_source_snapshots
+            WHERE aggregate_book_id = ? AND chapter_index = ? AND source_id = ?
+              AND source_chapter_id = ?
+            LIMIT 1
+            """,
+            (aggregate_book_id, chapter_index, source_id, source_chapter_id),
+        ).fetchone()
+        if row is None or not str(row[2] or "").strip():
+            return {}
+        return {
+            "content": str(row[2] or ""),
+            "sourceBookId": str(row[0] or ""),
+            "title": str(row[1] or ""),
+            "sourceChapterUrl": str(row[3] or ""),
+            "observedAt": str(row[4] or ""),
+            "origin": self._MANUAL_LOCAL_SNAPSHOT_ORIGIN,
+        }
+
+    def _local_manual_allowed(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        aggregate_book_id: str,
+        target_chapter_id: str,
+        chapter_index: int,
+        target_index: int,
+        target_title: str,
+        source_id: str,
+        source_chapter_id: str,
+    ) -> bool:
+        """Only a chapter this target actually captured may be adopted."""
+        row = conn.execute(
+            """
+            SELECT 1 FROM target_chapter_bindings
+            WHERE aggregate_book_id = ? AND target_chapter_id = ? AND source_id = ?
+              AND source_chapter_id = ? AND COALESCE(match_basis, '') <> 'local_anchor'
+            LIMIT 1
+            """,
+            (aggregate_book_id, target_chapter_id, source_id, source_chapter_id),
+        ).fetchone()
+        if row is not None:
+            return True
+        row = conn.execute(
+            """
+            SELECT 1 FROM aggregate_source_snapshots
+            WHERE aggregate_book_id = ? AND chapter_index = ? AND source_id = ?
+              AND source_chapter_id = ?
+            LIMIT 1
+            """,
+            (aggregate_book_id, chapter_index, source_id, source_chapter_id),
+        ).fetchone()
+        if row is not None:
+            return True
+        rows = conn.execute(
+            """
+            SELECT source_chapter_id, title, raw_order
+            FROM source_catalog_entries
+            WHERE aggregate_book_id = ? AND source_id = ?
+            ORDER BY raw_order ASC
+            """,
+            (aggregate_book_id, source_id),
+        ).fetchall()
+        if not rows:
+            return False
+        toc = [
+            {
+                "chapterId": str(item[0] or ""),
+                "title": str(item[1] or ""),
+                "index": int(item[2] or 0),
+            }
+            for item in rows
+        ]
+        for matched in self._match_candidate_toc_entries(
+            cand_chapters=toc,
+            target_index=target_index,
+            target_title=target_title,
+        ):
+            if self._resolve_manual_chapter_id(source_id, matched) == source_chapter_id:
+                return True
+        return False
+
+    def _load_local_manual_candidate(
+        self,
+        *,
+        aggregate_book_id: str,
+        target_chapter_id: str,
+        chapter_index: int,
+        target_index: int,
+        target_title: str,
+        source_id: str,
+        source_chapter_id: str,
+    ) -> dict[str, Any]:
+        """Resolve one captured body for (source, chapter) without any network."""
+        result: dict[str, Any] = {
+            "allowed": False,
+            "content": "",
+            "title": "",
+            "sourceBookId": "",
+            "sourceChapterUrl": "",
+            "versionId": "",
+            "observedAt": "",
+            "origin": "",
+        }
+        with self._conn() as conn:
+            result["allowed"] = self._local_manual_allowed(
+                conn,
+                aggregate_book_id=aggregate_book_id,
+                target_chapter_id=target_chapter_id,
+                chapter_index=chapter_index,
+                target_index=target_index,
+                target_title=target_title,
+                source_id=source_id,
+                source_chapter_id=source_chapter_id,
+            )
+            if not result["allowed"]:
+                return result
+            binding = conn.execute(
+                """
+                SELECT source_book_id, source_version_id
+                FROM target_chapter_bindings
+                WHERE aggregate_book_id = ? AND target_chapter_id = ? AND source_id = ?
+                  AND source_chapter_id = ? AND COALESCE(match_basis, '') <> 'local_anchor'
+                ORDER BY CASE status WHEN 'rejected' THEN 1 ELSE 0 END
+                LIMIT 1
+                """,
+                (aggregate_book_id, target_chapter_id, source_id, source_chapter_id),
+            ).fetchone()
+            source_book_id = str(binding[0] or "") if binding else ""
+            version_id = str(binding[1] or "") if binding else ""
+            body = self._local_manual_version_body(
+                conn,
+                aggregate_book_id=aggregate_book_id,
+                source_id=source_id,
+                source_book_id=source_book_id,
+                source_chapter_id=source_chapter_id,
+                version_id=version_id,
+            )
+            if body:
+                result.update(
+                    {
+                        "content": body["content"],
+                        "title": target_title,
+                        "sourceBookId": body["sourceBookId"],
+                        "versionId": body["versionId"],
+                        "observedAt": body["observedAt"],
+                        "origin": body["origin"],
+                    }
+                )
+                return result
+            snapshot = self._local_manual_snapshot_body(
+                conn,
+                aggregate_book_id=aggregate_book_id,
+                chapter_index=chapter_index,
+                source_id=source_id,
+                source_chapter_id=source_chapter_id,
+            )
+            if snapshot:
+                result.update(
+                    {
+                        "content": snapshot["content"],
+                        "title": snapshot["title"] or target_title,
+                        "sourceBookId": snapshot["sourceBookId"] or source_book_id,
+                        "sourceChapterUrl": snapshot["sourceChapterUrl"],
+                        "observedAt": snapshot["observedAt"],
+                        "origin": snapshot["origin"],
+                    }
+                )
+        return result
+
+    def _collect_local_manual_candidates(
+        self,
+        *,
+        chapter: dict[str, Any],
+        payload: dict[str, Any],
+        primary_source_id: str,
+        official_word_count: int,
+    ) -> dict[str, Any]:
+        """Build the manual-candidate list from captured inputs only."""
+        from app.services.aggregate_alignment import (
+            align_candidate_chapter,
+            classify_source_content,
+        )
+        from app.services.local_aggregator import word_count_gate
+
+        aggregate_book_id = str(chapter.get("aggregateBookId", "") or "")
+        target_chapter_id = str(chapter.get("chapterId", "") or "")
+        target_index = int(chapter.get("chapterIndex", 0) or 0)
+        target_title = str(chapter.get("title", "") or "")
+        official_preview = str(
+            self._load_source_snapshot_content(
+                aggregate_book_id=aggregate_book_id,
+                chapter_index=target_index,
+                source_id=primary_source_id,
+            ) or ""
+        ).strip()
+
+        captured: list[dict[str, Any]] = []
+        with self._conn() as conn:
+            allowed: dict[tuple[str, str], dict[str, Any]] = {}
+
+            def _allow(
+                source_id: str, source_chapter_id: str, **meta: Any
+            ) -> None:
+                if (
+                    not source_id
+                    or source_id == primary_source_id
+                    or not source_chapter_id
+                    or not self._manual_source_enabled(
+                        conn, aggregate_book_id, source_id
+                    )
+                ):
+                    return
+                entry = allowed.setdefault(
+                    (source_id, source_chapter_id),
+                    {"title": target_title, "sourceBookId": ""},
+                )
+                for key, value in meta.items():
+                    if value and not entry.get(key):
+                        entry[key] = value
+
+            for row in conn.execute(
+                """
+                SELECT source_id, source_book_id, source_chapter_id, source_version_id
+                FROM target_chapter_bindings
+                WHERE aggregate_book_id = ? AND target_chapter_id = ?
+                  AND COALESCE(match_basis, '') <> 'local_anchor'
+                """,
+                (aggregate_book_id, target_chapter_id),
+            ).fetchall():
+                _allow(
+                    str(row[0] or ""),
+                    str(row[2] or ""),
+                    sourceBookId=str(row[1] or ""),
+                )
+
+            for row in conn.execute(
+                """
+                SELECT source_id, source_book_id, source_chapter_id, title
+                FROM aggregate_source_snapshots
+                WHERE aggregate_book_id = ? AND chapter_index = ?
+                """,
+                (aggregate_book_id, target_index),
+            ).fetchall():
+                _allow(
+                    str(row[0] or ""),
+                    str(row[2] or ""),
+                    sourceBookId=str(row[1] or ""),
+                    title=str(row[3] or ""),
+                )
+
+            catalog_by_source: dict[str, list[dict[str, Any]]] = {}
+            for row in conn.execute(
+                """
+                SELECT source_id, source_chapter_id, title, raw_order
+                FROM source_catalog_entries
+                WHERE aggregate_book_id = ?
+                ORDER BY source_id ASC, raw_order ASC
+                """,
+                (aggregate_book_id,),
+            ).fetchall():
+                catalog_by_source.setdefault(str(row[0] or ""), []).append(
+                    {
+                        "chapterId": str(row[1] or ""),
+                        "title": str(row[2] or ""),
+                        "index": int(row[3] or 0),
+                    }
+                )
+            for source_id, toc in catalog_by_source.items():
+                if source_id == primary_source_id:
+                    continue
+                if not self._manual_source_enabled(conn, aggregate_book_id, source_id):
+                    continue
+                for matched in self._match_candidate_toc_entries(
+                    cand_chapters=toc,
+                    target_index=target_index,
+                    target_title=target_title,
+                ):
+                    _allow(
+                        source_id,
+                        self._resolve_manual_chapter_id(source_id, matched),
+                        title=str(matched.get("title", "") or ""),
+                    )
+
+            for (source_id, source_chapter_id), meta in sorted(allowed.items()):
+                body = self._local_manual_version_body(
+                    conn,
+                    aggregate_book_id=aggregate_book_id,
+                    source_id=source_id,
+                    source_book_id=str(meta.get("sourceBookId") or ""),
+                    source_chapter_id=source_chapter_id,
+                )
+                if not body:
+                    continue
+                captured.append(
+                    {
+                        "sourceId": source_id,
+                        "sourceChapterId": source_chapter_id,
+                        "sourceBookId": body["sourceBookId"],
+                        "title": str(meta.get("title") or target_title),
+                        "content": body["content"],
+                        "versionId": body["versionId"],
+                        "observedAt": body["observedAt"],
+                        "origin": body["origin"],
+                    }
+                )
+
+            for (source_id, source_chapter_id), meta in sorted(allowed.items()):
+                snapshot = self._local_manual_snapshot_body(
+                    conn,
+                    aggregate_book_id=aggregate_book_id,
+                    chapter_index=target_index,
+                    source_id=source_id,
+                    source_chapter_id=source_chapter_id,
+                )
+                if not snapshot:
+                    continue
+                captured.append(
+                    {
+                        "sourceId": source_id,
+                        "sourceChapterId": source_chapter_id,
+                        "sourceBookId": snapshot["sourceBookId"]
+                        or str(meta.get("sourceBookId") or ""),
+                        "title": snapshot["title"]
+                        or str(meta.get("title") or "")
+                        or target_title,
+                        "content": snapshot["content"],
+                        "versionId": "",
+                        "observedAt": snapshot["observedAt"],
+                        "origin": snapshot["origin"],
+                    }
+                )
+
+        items: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in captured:
+            key = (entry["sourceId"], entry["sourceChapterId"])
+            if key in seen:
+                continue
+            seen.add(key)
+            content = entry["content"]
+            classification = str(
+                classify_source_content(
+                    content,
+                    source_id=entry["sourceId"],
+                    source_word_count=official_word_count,
+                ).get("classification", "")
+                or "unknown"
+            )
+            gate = (
+                word_count_gate(content, official_word_count)
+                if official_word_count > 0
+                else {"passed": True, "actual": len(content), "expected": 0, "ratio": None}
+            )
+            aligned = {
+                "alignmentPassed": False,
+                "titleSimilarity": 0.0,
+                "previewSimilarity": 0.0,
+                "headPreviewSimilarity": 0.0,
+                "alignmentReason": "no_preview_available",
+            }
+            if official_preview:
+                aligned = align_candidate_chapter(
+                    official_preview=official_preview,
+                    candidate_title=entry["title"],
+                    candidate_content=content,
+                    expected_title=target_title,
+                )
+            longer_than_preview = (
+                not official_preview or len(content) > len(official_preview)
+            )
+            tail_keep = self.MANUAL_PREVIEW_TAIL_CHARS
+            items.append(
+                {
+                    "sourceId": entry["sourceId"],
+                    "sourceName": self._source_display_name(
+                        entry["sourceId"], aggregate_book_id
+                    ),
+                    "sourceChapterId": entry["sourceChapterId"],
+                    "candidateTitle": entry["title"],
+                    "officialWordCount": official_word_count,
+                    "contentLength": len(content),
+                    "classification": classification,
+                    "wordCount": {
+                        "passed": bool(gate.get("passed")),
+                        "actual": gate.get("actual", len(content)),
+                        "expected": official_word_count,
+                        "ratio": gate.get("ratio"),
+                    },
+                    "alignment": {
+                        "passed": bool(aligned.get("alignmentPassed")),
+                        "titleSimilarity": aligned.get("titleSimilarity", 0.0),
+                        "previewSimilarity": aligned.get("previewSimilarity", 0.0),
+                        "headPreviewSimilarity": aligned.get("headPreviewSimilarity", 0.0),
+                        "reason": aligned.get("alignmentReason", ""),
+                    },
+                    "autoAcceptable": bool(
+                        classification == "full"
+                        and gate.get("passed")
+                        and longer_than_preview
+                        and (not official_preview or aligned.get("alignmentPassed"))
+                    ),
+                    "head": content[: self.MANUAL_PREVIEW_HEAD_CHARS],
+                    "tail": (
+                        content[-tail_keep:] if len(content) > tail_keep * 2 else ""
+                    ),
+                    "error": "",
+                    "contentHash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                    "sourceVersionId": entry["versionId"],
+                    "sourceOrigin": entry["origin"],
+                    "observedAt": entry["observedAt"],
+                }
+            )
+        return {
+            "targetTitle": target_title,
+            "chapterIndex": target_index,
+            "officialPreviewLength": len(official_preview),
+            "officialWordCount": official_word_count,
+            "items": items,
+            "sourceErrors": [],
+            "localOnly": True,
+        }
+
+    async def scan_manual_candidates(
+        self, catalog, chapter: dict[str, Any], *, local_only: bool = False
+    ) -> dict[str, Any]:
         """只读扫描该章在各候选源上的匹配章节，返回内容预览与自动校验数据。
 
         与自动补全共用同一套发现/匹配/分类/对齐原语，但不应用任何拒绝门、
@@ -3934,6 +4786,13 @@ class AggregateProcessor:
 
         payload = self._load_aggregate_payload(aggregate_book_id)
         primary_source_id = str(payload.get("primarySourceId", "") or "")
+        if local_only or catalog is None:
+            return self._collect_local_manual_candidates(
+                chapter=chapter,
+                payload=payload,
+                primary_source_id=primary_source_id,
+                official_word_count=official_word_count,
+            )
         payload = await self._ensure_candidate_sources_for_book(aggregate_book_id, payload)
         candidates = self._candidate_sources_from_payload(
             payload, primary_source_id, aggregate_book_id, include_expansion=True,
@@ -4004,6 +4863,10 @@ class AggregateProcessor:
                     "head": "",
                     "tail": "",
                     "error": "",
+                    "contentHash": "",
+                    "sourceVersionId": "",
+                    "sourceOrigin": "remote_refresh",
+                    "observedAt": self._now(),
                 }
                 try:
                     async with self._source_slot(
@@ -4018,6 +4881,11 @@ class AggregateProcessor:
                     continue
 
                 item["contentLength"] = len(cand_content)
+                item["contentHash"] = (
+                    hashlib.sha256(cand_content.encode("utf-8")).hexdigest()
+                    if cand_content
+                    else ""
+                )
                 is_official = self._is_official_source(cand_source_id)
                 candidate_word_count = self._extract_source_word_count(cand_result)
                 gate_word_count = official_word_count if official_word_count > 0 else candidate_word_count
@@ -4098,6 +4966,7 @@ class AggregateProcessor:
             "officialWordCount": official_word_count,
             "items": items,
             "sourceErrors": source_errors,
+            "localOnly": False,
         }
 
     async def apply_manual_candidate(
@@ -4106,8 +4975,15 @@ class AggregateProcessor:
         chapter: dict[str, Any],
         source_id: str,
         source_chapter_id: str,
+        *,
+        expected_content_hash: str = "",
+        local_only: bool = False,
     ) -> dict[str, Any]:
-        """人工采纳指定源的指定章节：跳过自动校验门，但净化/快照/审计不跳。"""
+        """人工采纳指定源的指定章节：跳过自动校验门，但净化/快照/审计不跳。
+
+        ``local_only=True``（或 ``catalog is None``）时只使用已捕获的本地版本
+        与快照，绝不联网，也不触发候选源发现。
+        """
         from app.services.aggregate_alignment import (
             align_candidate_chapter,
             build_source_alignment_json,
@@ -4129,17 +5005,10 @@ class AggregateProcessor:
 
         payload = self._load_aggregate_payload(aggregate_book_id)
         primary_source_id = str(payload.get("primarySourceId", "") or "")
-        payload = await self._ensure_candidate_sources_for_book(aggregate_book_id, payload)
-        candidates = self._candidate_sources_from_payload(
-            payload, primary_source_id, aggregate_book_id, include_expansion=True,
-        )
-        cand_entry = next(
-            (c for c in candidates if str(c.get("sourceId", "") or "") == source_id),
-            None,
-        )
-        if cand_entry is None:
-            raise ValueError("manual_source_not_available")
-        cand_book_id = str(cand_entry.get("bookId", "") or "")
+        use_local = bool(local_only or catalog is None)
+        if not use_local:
+            payload = await self._ensure_candidate_sources_for_book(aggregate_book_id, payload)
+            primary_source_id = str(payload.get("primarySourceId", "") or primary_source_id)
 
         official_preview = str(
             self._load_source_snapshot_content(
@@ -4149,44 +5018,96 @@ class AggregateProcessor:
             ) or ""
         ).strip()
 
-        cand_toc = await self._cached_toc(
-            catalog,
-            cand_book_id,
-            aggregate_book_id=aggregate_book_id,
-            source_id=source_id,
-        )
-        cand_chapters = [c for c in cand_toc.get("chapters", []) if isinstance(c, dict)]
-        matched_chapter: dict[str, Any] | None = None
-        for matched in self._match_candidate_toc_entries(
-            cand_chapters=cand_chapters,
-            target_index=target_index,
-            target_title=target_title,
-        ):
-            if self._resolve_manual_chapter_id(source_id, matched) == source_chapter_id:
-                matched_chapter = matched
-                break
-        if matched_chapter is None:
-            # 安全闸：只允许采纳该章实际匹配到的候选，杜绝任意章节注入。
-            raise ValueError("manual_target_not_matched")
-        candidate_title = str(matched_chapter.get("title", "") or target_title)
+        source_origin = "remote_refresh"
+        source_chapter_url = ""
+        cand_result: dict[str, Any] = {}
+        if use_local:
+            if not self._manual_source_available(
+                aggregate_book_id=aggregate_book_id,
+                source_id=source_id,
+                payload=payload,
+                primary_source_id=primary_source_id,
+            ):
+                raise ValueError("manual_source_not_available")
+            local = self._load_local_manual_candidate(
+                aggregate_book_id=aggregate_book_id,
+                target_chapter_id=str(chapter.get("chapterId", "") or ""),
+                chapter_index=int(target_index or 0),
+                target_index=int(target_index or 0),
+                target_title=target_title,
+                source_id=source_id,
+                source_chapter_id=source_chapter_id,
+            )
+            if not local["allowed"]:
+                # 安全闸：只允许采纳该章实际捕获到的候选，杜绝任意章节注入。
+                raise ValueError("manual_target_not_matched")
+            if not str(local["content"] or "").strip():
+                raise ValueError("manual_local_version_missing")
+            cand_content = str(local["content"])
+            cand_book_id = str(local["sourceBookId"] or "")
+            candidate_title = str(local["title"] or target_title)
+            source_chapter_url = str(local["sourceChapterUrl"] or "")
+            source_origin = str(local["origin"] or self._MANUAL_LOCAL_VERSION_ORIGIN)
+        else:
+            candidates = self._candidate_sources_from_payload(
+                payload, primary_source_id, aggregate_book_id, include_expansion=True,
+            )
+            cand_entry = next(
+                (c for c in candidates if str(c.get("sourceId", "") or "") == source_id),
+                None,
+            )
+            if cand_entry is None:
+                raise ValueError("manual_source_not_available")
+            cand_book_id = str(cand_entry.get("bookId", "") or "")
 
-        self._log_chapter_step(
-            aggregate_book_id=aggregate_book_id,
-            chapter_index=target_index,
-            title=target_title,
-            event="manual_apply_start",
-            stage="stage2",
-            payload={"step": "手动选源：正在拉取并采纳",
-                     "sourceId": source_id, "candidateTitle": candidate_title},
-        )
-        async with self._source_slot(
-            aggregate_book_id=aggregate_book_id,
-            source_id=source_id,
-        ):
-            cand_result = await catalog.chapter(source_chapter_id)
-        cand_content = str(cand_result.get("content", "") or "")
-        if not cand_content.strip():
-            raise ValueError("manual_candidate_empty")
+            cand_toc = await self._cached_toc(
+                catalog,
+                cand_book_id,
+                aggregate_book_id=aggregate_book_id,
+                source_id=source_id,
+            )
+            cand_chapters = [
+                c for c in cand_toc.get("chapters", []) if isinstance(c, dict)
+            ]
+            matched_chapter: dict[str, Any] | None = None
+            for matched in self._match_candidate_toc_entries(
+                cand_chapters=cand_chapters,
+                target_index=target_index,
+                target_title=target_title,
+            ):
+                if self._resolve_manual_chapter_id(source_id, matched) == source_chapter_id:
+                    matched_chapter = matched
+                    break
+            if matched_chapter is None:
+                # 安全闸：只允许采纳该章实际匹配到的候选，杜绝任意章节注入。
+                raise ValueError("manual_target_not_matched")
+            candidate_title = str(matched_chapter.get("title", "") or target_title)
+
+            self._log_chapter_step(
+                aggregate_book_id=aggregate_book_id,
+                chapter_index=target_index,
+                title=target_title,
+                event="manual_apply_start",
+                stage="stage2",
+                payload={"step": "手动选源：正在拉取并采纳",
+                         "sourceId": source_id, "candidateTitle": candidate_title},
+            )
+            async with self._source_slot(
+                aggregate_book_id=aggregate_book_id,
+                source_id=source_id,
+            ):
+                cand_result = await catalog.chapter(source_chapter_id)
+            cand_content = str(cand_result.get("content", "") or "")
+            if not cand_content.strip():
+                raise ValueError("manual_candidate_empty")
+            source_chapter_url = self._extract_source_chapter_url(
+                cand_result, source_chapter_id
+            )
+
+        content_hash = hashlib.sha256(cand_content.encode("utf-8")).hexdigest()
+        expected_hash = str(expected_content_hash or "").strip().lower()
+        if expected_hash and content_hash != expected_hash:
+            raise ValueError("manual_candidate_version_changed")
 
         is_official = self._is_official_source(source_id)
         candidate_word_count = self._extract_source_word_count(cand_result)
@@ -4217,7 +5138,9 @@ class AggregateProcessor:
                 expected_title=target_title,
             )
 
-        source_chapter_url = self._extract_source_chapter_url(cand_result, source_chapter_id)
+        source_chapter_url = source_chapter_url or self._extract_source_chapter_url(
+            cand_result, source_chapter_id
+        )
         self._save_source_snapshot(
             aggregate_book_id=aggregate_book_id,
             chapter_index=target_index or 0,
@@ -4249,6 +5172,8 @@ class AggregateProcessor:
             "sourceChapterId": source_chapter_id,
             "candidateTitle": candidate_title,
             "contentLength": len(cand_content),
+            "contentHash": content_hash,
+            "sourceOrigin": source_origin,
             "officialWordCount": official_word_count,
             "classification": str(cls.get("classification", "") or ""),
             "wordCount": {
@@ -4269,8 +5194,8 @@ class AggregateProcessor:
         alignment_json["crossSourceConsensusMode"] = "manual"
 
         result = await self._process_full_content(
-            catalog=catalog,
-            chapter=chapter,
+            catalog=None if use_local else catalog,
+            chapter={**chapter, "allowOverwriteManual": True, "enforceActiveBook": False},
             content=cand_content,
             classification={"classification": "full", "alignmentJson": alignment_json},
             # 与自动候选路径一致：净化/词库按采纳源执行；真正的官方源 id
@@ -4292,7 +5217,194 @@ class AggregateProcessor:
             payload={"step": "手动选源采纳完成", "sourceId": source_id,
                      "contentLength": result.get("contentLength", len(cand_content))},
         )
+        if result.get("skipped"):
+            return {"ok": False, "reason": str(result.get("reason") or "write_blocked")}
         return {"ok": True, **result, "manual": manual_meta}
+
+    def _manual_source_available(
+        self,
+        *,
+        aggregate_book_id: str,
+        source_id: str,
+        payload: dict[str, Any],
+        primary_source_id: str,
+    ) -> bool:
+        if not source_id:
+            return False
+        if source_id == primary_source_id:
+            return True
+        for item in self._candidate_sources_from_payload(
+            payload, primary_source_id, aggregate_book_id, include_expansion=True
+        ):
+            if str(item.get("sourceId", "") or "") == source_id:
+                return True
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM aggregate_book_sources
+                WHERE aggregate_book_id = ? AND source_id = ? AND enabled = 1
+                LIMIT 1
+                """,
+                (aggregate_book_id, source_id),
+            ).fetchone()
+        return row is not None
+
+    async def refresh_manual_candidates(
+        self, catalog, chapter: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Explicitly re-fetch candidate catalogs/bodies, then scan locally.
+
+        Only this method performs network calls for the manual-candidate dialog;
+        the following scan and apply read the captured versions/snapshots.
+        """
+        from app.services.source_collector import SourceCollector
+
+        aggregate_book_id = str(chapter.get("aggregateBookId", "") or "")
+        target_index = int(chapter.get("chapterIndex", 0) or 0)
+        target_title = str(chapter.get("title", "") or "")
+        payload = self._load_aggregate_payload(aggregate_book_id)
+        primary_source_id = str(payload.get("primarySourceId", "") or "")
+        payload = await self._ensure_candidate_sources_for_book(aggregate_book_id, payload)
+        primary_source_id = str(payload.get("primarySourceId", "") or primary_source_id)
+        candidates = self._candidate_sources_from_payload(
+            payload, primary_source_id, aggregate_book_id, include_expansion=True
+        )
+
+        book_name, book_author = self._shared_book_identity(aggregate_book_id)
+        collector = SourceCollector(db_path=self.db_path, storage=self._shared_book_storage())
+        source_errors: list[dict[str, str]] = []
+        refreshed = 0
+        for cand in candidates:
+            cand_source_id = str(cand.get("sourceId", "") or "")
+            cand_book_id = str(cand.get("bookId", "") or "")
+            if (
+                not cand_source_id
+                or not cand_book_id
+                or cand_source_id == primary_source_id
+            ):
+                continue
+            source_name = self._source_display_name(cand_source_id, aggregate_book_id)
+            try:
+                cand_toc = await self._cached_toc(
+                    catalog,
+                    cand_book_id,
+                    aggregate_book_id=aggregate_book_id,
+                    source_id=cand_source_id,
+                )
+                cand_chapters = [
+                    c for c in cand_toc.get("chapters", []) if isinstance(c, dict)
+                ]
+            except Exception as exc:
+                source_errors.append(
+                    {
+                        "sourceId": cand_source_id,
+                        "sourceName": source_name,
+                        "error": str(exc) or "目录加载失败",
+                    }
+                )
+                continue
+            if cand_chapters and book_name:
+                try:
+                    collector.sync_catalog(
+                        aggregate_book_id=aggregate_book_id,
+                        source_id=cand_source_id,
+                        source_book_id=cand_book_id,
+                        chapters=cand_chapters,
+                        live_observed=True,
+                    )
+                except Exception as exc:
+                    source_errors.append(
+                        {
+                            "sourceId": cand_source_id,
+                            "sourceName": source_name,
+                            "error": str(exc) or "目录保存失败",
+                        }
+                    )
+            matched = self._match_candidate_toc_entries(
+                cand_chapters=cand_chapters,
+                target_index=target_index,
+                target_title=target_title,
+            )[: self.MANUAL_SCAN_ENTRIES_PER_SOURCE]
+            for matched_ch in matched:
+                cand_chapter_id = self._resolve_manual_chapter_id(
+                    cand_source_id, matched_ch
+                )
+                if not cand_chapter_id:
+                    continue
+                candidate_title = str(matched_ch.get("title", "") or target_title)
+                try:
+                    async with self._source_slot(
+                        aggregate_book_id=aggregate_book_id,
+                        source_id=cand_source_id,
+                    ):
+                        cand_result = await catalog.chapter(cand_chapter_id)
+                except Exception as exc:
+                    source_errors.append(
+                        {
+                            "sourceId": cand_source_id,
+                            "sourceName": source_name,
+                            "error": str(exc) or "正文拉取失败",
+                        }
+                    )
+                    continue
+                cand_content = str(cand_result.get("content", "") or "")
+                if not cand_content.strip():
+                    continue
+                if book_name:
+                    try:
+                        collector._write_version(
+                            aggregate_book_id=aggregate_book_id,
+                            source_id=cand_source_id,
+                            source_book_id=cand_book_id,
+                            source_chapter_id=cand_chapter_id,
+                            book_name=book_name,
+                            book_author=book_author,
+                            raw_content=cand_content,
+                            raw_hash=hashlib.sha256(
+                                cand_content.encode("utf-8")
+                            ).hexdigest(),
+                            complete=True,
+                            quality_reason="",
+                            pagination_end_reason="complete",
+                            now=datetime.now(timezone.utc),
+                        )
+                    except Exception as exc:
+                        source_errors.append(
+                            {
+                                "sourceId": cand_source_id,
+                                "sourceName": source_name,
+                                "error": str(exc) or "版本保存失败",
+                            }
+                        )
+                try:
+                    self._save_source_snapshot(
+                        aggregate_book_id=aggregate_book_id,
+                        chapter_index=target_index,
+                        source_id=cand_source_id,
+                        source_book_id=cand_book_id,
+                        source_chapter_id=cand_chapter_id,
+                        title=candidate_title,
+                        raw_content=cand_content,
+                        source_chapter_url=self._extract_source_chapter_url(
+                            cand_result, cand_chapter_id
+                        ),
+                        classification="full",
+                    )
+                except Exception as exc:
+                    source_errors.append(
+                        {
+                            "sourceId": cand_source_id,
+                            "sourceName": source_name,
+                            "error": str(exc) or "快照保存失败",
+                        }
+                    )
+                refreshed += 1
+
+        scan = await self.scan_manual_candidates(None, chapter, local_only=True)
+        scan["refreshed"] = True
+        scan["refreshedCount"] = refreshed
+        scan["sourceErrors"] = [*scan.get("sourceErrors", []), *source_errors]
+        return scan
 
     def _try_snapshot_candidate_content(
         self,
@@ -4328,7 +5440,7 @@ class AggregateProcessor:
         with self._conn() as conn:
             rows = conn.execute(
                 f"""
-                SELECT source_id, title, clean_content
+                SELECT source_id, title, clean_content, source_book_id
                 FROM aggregate_source_snapshots
                 WHERE aggregate_book_id = ? AND chapter_index = ?
                   AND source_id IN ({placeholders})
@@ -4346,7 +5458,19 @@ class AggregateProcessor:
             # official body or word-count anchor it remains a snapshot only.
             return {"all_sources_failed": bool(rows), "attempted_source_ids": sorted(allowed_source_ids)}
         accepted: list[dict[str, Any]] = []
-        for source_id, candidate_title, content in rows:
+        active_book_ids = self._active_source_book_id_map(aggregate_book_id)
+        mismatched_sources: list[str] = []
+        for source_id, candidate_title, content, snapshot_book_id in rows:
+            expected_book_id = active_book_ids.get(str(source_id or ""), "")
+            if (
+                expected_book_id
+                and str(snapshot_book_id or "").strip()
+                and str(snapshot_book_id).strip() != expected_book_id
+            ):
+                # Same source id, another source-side book: keep the snapshot but
+                # never reuse it at this position.
+                mismatched_sources.append(str(source_id or ""))
+                continue
             candidate_content = str(content or "")
             classification = classify_source_content(
                 candidate_content,
@@ -4396,10 +5520,32 @@ class AggregateProcessor:
                     primary_source_id=primary_source_id,
                 ),
             })
+        if mismatched_sources:
+            self._log_chapter_step(
+                aggregate_book_id=aggregate_book_id,
+                chapter_index=chapter_index,
+                title=target_title,
+                event="snapshot_identity_conflict",
+                stage="stage2",
+                payload={
+                    "step": "快照来源书与当前映射不符，已拒绝原位复用",
+                    "sourceIds": sorted(set(mismatched_sources)),
+                },
+            )
         selected, consensus = self._select_consistent_candidate(
             accepted,
             allow_degraded=len(accepted) in (1, 2),
         )
+        if selected is not None and len(accepted) >= CROSS_SOURCE_INITIAL_COMPARE_COUNT:
+            # Mirror the live path: exactly three accepted sources must agree
+            # unanimously (a sentence-order outlier leaves the active set first);
+            # only an expanded set falls back to a strict majority.
+            if not self._has_stable_candidate_consensus(
+                consensus,
+                candidate_count=len(accepted),
+                require_unanimous=len(accepted) == CROSS_SOURCE_INITIAL_COMPARE_COUNT,
+            ):
+                selected = None
         if selected is None:
             return {"all_sources_failed": bool(rows), "attempted_source_ids": sorted(allowed_source_ids)} if rows else None
 
@@ -4426,6 +5572,7 @@ class AggregateProcessor:
             chapter_title=target_title,
             aggregate_book_id=aggregate_book_id,
             chapter_index=chapter_index,
+            family_map=self._family_map_from_consensus(consensus),
         )
 
     def _select_consistent_candidate(
@@ -4433,80 +5580,53 @@ class AggregateProcessor:
         candidates: list[dict[str, Any]],
         *,
         allow_degraded: bool = False,
+        family_overrides: dict[str, str] | None = None,
+        plugin_metadata: dict[str, dict[str, Any]] | None = None,
+        suspected_correlated_sources: set[str] | None = None,
+        pair_cache: dict | None = None,
+        order_cache: dict | None = None,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-        """Select the best supported candidate, optionally degrading to priority order."""
-        from app.services.aggregate_alignment import (
-            CROSS_SOURCE_CONTENT_SIMILARITY_THRESHOLD,
-            analyze_sentence_order_consensus,
-            cross_source_content_similarity,
+        """Select the best supported candidate, optionally degrading to priority order.
+
+        Votes are counted per independent source family (roadmap §7.2): repeated
+        captures of one source chapter are a single asset, mirrors collapse into
+        one family vote, and a chain ``A≈B, B≈C, A≉C`` or a tied 2-vs-2 split
+        yields no unique maximum clique, so nothing is auto-accepted.
+        """
+        from app.services import source_family
+
+        result = source_family.evaluate_clique_consensus(
+            candidates,
+            require_unanimous=True,
+            allow_two_source_degraded=allow_degraded,
+            family_overrides=family_overrides,
+            plugin_metadata=plugin_metadata,
+            suspected_correlated_sources=suspected_correlated_sources,
+            pair_cache=pair_cache,
+            order_cache=order_cache,
         )
-
-        consensus: list[dict[str, Any]] = []
-        from app.services.aggregate_line_consensus import direct_consensus_gap_count
-
-        sentence_order_audits = analyze_sentence_order_consensus(candidates)
-        eligible_candidates: list[dict[str, Any]] = []
+        # Keep the historical side effect: the sentence-order audit is written
+        # back onto the caller's candidate objects so the purification step can
+        # exclude an order outlier from its comparison set.
+        audits = result.get("sentenceOrderAudits") or {}
         for candidate in candidates:
-            source_id = str(candidate.get("source_id", "") or "")
-            sentence_order = sentence_order_audits.get(source_id, {})
-            alignment_json = dict(candidate.get("alignment_json") or {})
-            alignment_json["sentenceOrder"] = sentence_order
-            candidate["alignment_json"] = alignment_json
-            if not sentence_order.get("rejected"):
-                eligible_candidates.append(candidate)
-
-        ranked: list[tuple[int, int, float, int, dict[str, Any]]] = []
-        for index, candidate in enumerate(candidates):
-            source_id = str(candidate.get("source_id", "") or "")
-            sentence_order = sentence_order_audits.get(source_id, {})
-            if sentence_order.get("rejected"):
-                consensus.append({
-                    "sourceId": source_id,
-                    "supportingSourceIds": [],
-                    "supportCount": 0,
-                    "averageSimilarity": 0.0,
-                    "sentenceOrderStatus": "rejected_order_mismatch",
-                    "sentenceOrder": sentence_order,
-                })
+            if not isinstance(candidate, dict):
                 continue
-            scores: list[float] = []
-            peers: list[str] = []
-            for peer in eligible_candidates:
-                if peer is candidate:
-                    continue
-                score = cross_source_content_similarity(
-                    candidate.get("content", ""), peer.get("content", "")
-                )
-                if score >= CROSS_SOURCE_CONTENT_SIMILARITY_THRESHOLD:
-                    scores.append(score)
-                    peers.append(str(peer.get("source_id", "")))
-            consensus.append({
-                "sourceId": candidate.get("source_id", ""),
-                "supportingSourceIds": peers,
-                "supportCount": len(peers),
-                "averageSimilarity": round(sum(scores) / len(scores), 4) if scores else 0.0,
-                "sentenceOrderStatus": sentence_order.get("status", "insufficient_evidence"),
-            })
-            if scores:
-                direct_gap_count = direct_consensus_gap_count(
-                    str(candidate.get("content", "") or ""),
-                    eligible_candidates,
-                    selected_source_id=str(candidate.get("source_id", "") or ""),
-                )
-                consensus[-1]["directConsensusGapCount"] = direct_gap_count
-                ranked.append((
-                    len(scores),
-                    direct_gap_count,
-                    sum(scores) / len(scores),
-                    index,
-                    candidate,
-                ))
-        if not ranked:
-            if allow_degraded and len(eligible_candidates) in (1, 2):
-                return eligible_candidates[0], consensus
-            return None, consensus
-        ranked.sort(key=lambda item: (-item[0], item[1], -item[2], item[3]))
-        return ranked[0][4], consensus
+            source_id = str(candidate.get("source_id", "") or "")
+            audit = audits.get(source_id)
+            if not audit:
+                continue
+            alignment_json = dict(candidate.get("alignment_json") or {})
+            alignment_json["sentenceOrder"] = audit
+            candidate["alignment_json"] = alignment_json
+        # A unique maximum clique of two families is a real agreement even when
+        # a third candidate is an outlier; hand back its best-ranked member so
+        # callers keep the historical ranking behaviour and still gate on
+        # ``_has_stable_candidate_consensus`` before publishing.
+        selected = result.get("selected")
+        if result.get("uniqueMaxClique") and int(result.get("cliqueSize") or 0) >= 2:
+            selected = result.get("bestCandidate")
+        return selected, list(result.get("consensus") or [])
 
     @staticmethod
     def _has_stable_candidate_consensus(
@@ -4515,7 +5635,12 @@ class AggregateProcessor:
         candidate_count: int,
         require_unanimous: bool,
     ) -> bool:
-        """Require three-source unanimity first, then a strict majority after expansion."""
+        """Require three-source unanimity first, then a strict majority after expansion.
+
+        Family-aware entries carry ``cliqueStatus``/``cliqueSize``/``
+        activeFamilyCount``; a call site that constructs plain dicts keeps the
+        legacy per-plugin arithmetic.
+        """
         active_consensus = [
             item for item in consensus
             if item.get("sentenceOrderStatus") != "rejected_order_mismatch"
@@ -4523,6 +5648,25 @@ class AggregateProcessor:
         active_count = len(active_consensus)
         if active_count < 2:
             return False
+        family_meta = next(
+            (item for item in consensus if item.get("cliqueStatus")), None
+        )
+        if family_meta is not None:
+            clique_status = str(family_meta.get("cliqueStatus") or "")
+            clique_size = int(family_meta.get("cliqueSize") or 0)
+            active_families = int(
+                family_meta.get("activeFamilyCount") or active_count
+            )
+            if clique_status != "unique" or clique_size < 2:
+                return False
+            if active_families <= 2:
+                return clique_size >= active_families
+            if require_unanimous:
+                return clique_size == active_families and clique_size >= 3
+            return (
+                clique_size >= CROSS_SOURCE_INITIAL_COMPARE_COUNT
+                and clique_size * 2 > active_families
+            )
         if require_unanimous:
             return all(
                 int(item.get("supportCount", 0) or 0) == active_count - 1
@@ -4534,7 +5678,34 @@ class AggregateProcessor:
             for item in active_consensus
         )
 
-    def _match_candidate_toc_entries(
+    @staticmethod
+    def _family_map_from_consensus(consensus: list[dict[str, Any]]) -> dict[str, str]:
+        """Map every consented source id onto its independent family id."""
+        mapping: dict[str, str] = {}
+        for item in consensus or []:
+            source_id = str(item.get("sourceId") or "").strip()
+            family_id = str(item.get("familyId") or "").strip()
+            if source_id and family_id:
+                mapping[source_id] = family_id
+        return mapping
+
+    @staticmethod
+    def _deletion_supported_by_families(consensus: list[dict[str, Any]]) -> bool:
+        """Deletion needs three independent families behind one unique clique."""
+        meta = next((item for item in consensus if item.get("cliqueStatus")), None)
+        if meta is None:
+            active = [
+                item for item in consensus
+                if item.get("sentenceOrderStatus") != "rejected_order_mismatch"
+            ]
+            return len(active) >= 3
+        return (
+            str(meta.get("cliqueStatus") or "") == "unique"
+            and int(meta.get("cliqueSize") or 0) >= 3
+            and int(meta.get("activeFamilyCount") or 0) >= 3
+        )
+
+    def _match_candidate_toc_entries_legacy(
         self,
         *,
         cand_chapters: list[dict[str, Any]],
@@ -4592,6 +5763,28 @@ class AggregateProcessor:
             return [item[2] for item in title_matches[:3]]
         index_fallbacks.sort(key=lambda item: item[0])
         return [item[1] for item in index_fallbacks[:3]]
+
+    def _match_candidate_toc_entries(
+        self,
+        *,
+        cand_chapters: list[dict[str, Any]],
+        target_index: int,
+        target_title: str,
+        toc_index: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Indexed matcher; identical results to the preserved legacy scan."""
+        from app.services.toc_matcher import match_candidate_toc_entries_indexed
+
+        return match_candidate_toc_entries_indexed(
+            cand_chapters=cand_chapters,
+            target_index=target_index,
+            target_title=target_title,
+            ordinal_extractor=self._chapter_ordinal_from_title,
+            title_rank_fn=self._candidate_title_match_rank,
+            distant_allowed_fn=self._distant_ordinal_match_allowed,
+            max_index_drift=CANDIDATE_TITLE_MAX_INDEX_DRIFT,
+            toc_index=toc_index,
+        )
 
     @staticmethod
     def _distant_ordinal_match_allowed(
@@ -4817,6 +6010,106 @@ class AggregateProcessor:
         )
         return {"chapterId": chapter_id, "success": False, "error": str(exc), "errorCode": error_code}
 
+    WRITE_BLOCK_EVENTS = {
+        "manual_protected": "write_blocked_manual_protected",
+        "book_inactive": "write_blocked_book_inactive",
+        "identity_conflict": "write_blocked_identity_conflict",
+        "position_conflict": "write_blocked_identity_conflict",
+        "synthetic_identity": "write_blocked_identity_conflict",
+        "identity_mismatch": "write_blocked_identity_conflict",
+        "book_not_found": "write_blocked_missing_target",
+        "chapter_not_found": "write_blocked_missing_target",
+        "missing_identity": "write_blocked_missing_target",
+    }
+
+    def _chapter_write_guard(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        aggregate_book_id: str,
+        chapter_id: str,
+        chapter_index: int | None,
+        is_manual: bool,
+        allow_overwrite_manual: bool,
+        enforce_active_book: bool,
+        expected_source_chapter_id: str,
+    ) -> tuple[str, str]:
+        """Return ``(blocked_reason, stored_source_chapter_id)`` before writing.
+
+        The check runs twice: once before building trace metadata and again
+        inside the writing transaction, because a concurrent pause, archive,
+        source switch or manual override may land in between.
+        """
+        if enforce_active_book:
+            book_row = conn.execute(
+                "SELECT status FROM aggregate_book_tasks WHERE aggregate_book_id = ?",
+                (aggregate_book_id,),
+            ).fetchone()
+            if book_row is None:
+                return "book_not_found", ""
+            if str(book_row[0] or "").strip().lower() in {"paused", "archived"}:
+                return "book_inactive", ""
+        row = conn.execute(
+            """
+            SELECT manual_supplement, source_chapter_id, chapter_index
+            FROM aggregate_chapter_tasks
+            WHERE chapter_id = ? AND aggregate_book_id = ?
+            """,
+            (chapter_id, aggregate_book_id),
+        ).fetchone()
+        if row is None:
+            return "chapter_not_found", ""
+        stored_source_chapter_id = str(row[1] or "").strip()
+        stored_index = int(row[2] or 0)
+        if bool(row[0]) and not is_manual and not allow_overwrite_manual:
+            return "manual_protected", stored_source_chapter_id
+        effective_index = int(chapter_index or 0) or stored_index
+        if effective_index > 0 and not allow_overwrite_manual:
+            count_row = conn.execute(
+                """
+                SELECT COUNT(*) FROM aggregate_chapter_tasks
+                WHERE aggregate_book_id = ? AND chapter_index = ?
+                """,
+                (aggregate_book_id, effective_index),
+            ).fetchone()
+            if int((count_row[0] if count_row else 0) or 0) > 1:
+                return "identity_conflict", stored_source_chapter_id
+        if not allow_overwrite_manual and (
+            self._is_synthetic_source_chapter_id(aggregate_book_id, stored_source_chapter_id)
+            or self._is_synthetic_source_chapter_id(
+                aggregate_book_id, expected_source_chapter_id
+            )
+        ):
+            return "identity_conflict", stored_source_chapter_id
+        expected = str(expected_source_chapter_id or "").strip()
+        if expected and stored_source_chapter_id and expected != stored_source_chapter_id:
+            return "identity_conflict", stored_source_chapter_id
+        return "", stored_source_chapter_id
+
+    def _log_write_blocked(
+        self,
+        *,
+        aggregate_book_id: str,
+        chapter_id: str,
+        chapter_index: int | None,
+        title: str,
+        reason: str,
+        source_chapter_id: str = "",
+    ) -> None:
+        self._log_chapter_step(
+            aggregate_book_id=aggregate_book_id,
+            chapter_index=chapter_index,
+            title=title,
+            event=self.WRITE_BLOCK_EVENTS.get(reason, "write_blocked_identity_conflict"),
+            stage="write_guard",
+            payload={
+                "step": "写入前身份核对未通过，已保留当前发布内容",
+                "chapterId": chapter_id,
+                "reason": reason,
+                "sourceChapterId": source_chapter_id,
+            },
+        )
+
     def _write_chapter_result(
         self, *, chapter_id: str, aggregate_book_id: str, title: str,
         chapter_index: int | None, status: str, content: str,
@@ -4827,12 +6120,42 @@ class AggregateProcessor:
         word_count_validation: dict[str, Any] | None = None,
         lexicon_result: dict[str, Any] | None = None,
         manual_meta: dict[str, Any] | None = None,
-    ) -> None:
+        source_chapter_id: str = "",
+        expected_source_chapter_id: str = "",
+        allow_overwrite_manual: bool = False,
+        enforce_active_book: bool = True,
+        use_versioned_publication: bool = False,
+        lease: Any = None,
+    ) -> dict[str, Any]:
         if self._looks_like_garbled_text(content):
             raise ValueError("garbled chapter content")
         now = self._now()
         is_manual = bool(manual_meta)
         manual_meta_json = json.dumps(manual_meta or {}, ensure_ascii=False)
+        guard_args = {
+            "aggregate_book_id": aggregate_book_id,
+            "chapter_id": chapter_id,
+            "chapter_index": chapter_index,
+            "is_manual": is_manual,
+            "allow_overwrite_manual": allow_overwrite_manual,
+            "enforce_active_book": enforce_active_book,
+            "expected_source_chapter_id": expected_source_chapter_id or source_chapter_id,
+        }
+        with self._conn() as conn:
+            blocked, stored_source_chapter_id = self._chapter_write_guard(conn, **guard_args)
+        if blocked:
+            self._log_write_blocked(
+                aggregate_book_id=aggregate_book_id,
+                chapter_id=chapter_id,
+                chapter_index=chapter_index,
+                title=title,
+                reason=blocked,
+                source_chapter_id=expected_source_chapter_id or source_chapter_id,
+            )
+            return {"written": False, "reason": blocked, "chapterId": chapter_id}
+        resolved_source_chapter_id = str(
+            source_chapter_id or stored_source_chapter_id or ""
+        ).strip()
         trace_meta = self._build_trace_meta(
             aggregate_book_id=aggregate_book_id,
             chapter_index=chapter_index,
@@ -4846,6 +6169,7 @@ class AggregateProcessor:
             status=status,
             word_count_validation=word_count_validation,
             lexicon_result=lexicon_result,
+            source_chapter_id=resolved_source_chapter_id,
         )
         trace_hash = hashlib.sha256(
             json.dumps(trace_meta, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -4854,62 +6178,91 @@ class AggregateProcessor:
             aggregate_book_id=aggregate_book_id,
             chapter_index=int(chapter_index or 0),
         )
+        blocked_again = ""
         with self._conn() as conn:
-            conn.execute(
-                """UPDATE aggregate_chapter_tasks
-                   SET status = ?, content_length = ?, processed_content = '', last_processed_at = ?,
-                       placeholder = 0,
-                       error = '', last_error_code = '', retry_count = 0, next_retry_time = NULL,
-                       trace_hash = ?, policy_snapshot_json = ?, policy_version = COALESCE(policy_version, 1),
-                       source_snapshot_refs_json = ?,
-                       source_alignment_json = ?, fallback_source_id = ?,
-                       manual_supplement = ?, manual_supplement_json = ?,
-                       ai_model = '', deviation_score = 0, ai_self_score = 0,
-                       ai_prompt_tokens = 0, ai_completion_tokens = 0,
-                       source_word_count = ?, primary_source_chapter_url = ?, preview_only = ?,
-                       ai_total_tokens = 0, ai_latency_ms = 0,
-                       updated_at = ?
-                   WHERE chapter_id = ?""",
-                (status, len(content), now,
-                 trace_hash,
-                 json.dumps(trace_meta, ensure_ascii=False),
-                 json.dumps(snapshot_refs, ensure_ascii=False),
-                 json.dumps(alignment_json, ensure_ascii=False),
-                 fallback_source_id,
-                 1 if is_manual else 0, manual_meta_json,
-                 int(source_word_count or 0), primary_source_chapter_url or "", 1 if preview_only else 0,
-                 now, chapter_id),
-            )
-            file_result = self._write_aggregate_chapter_file(
-                conn, chapter_id=chapter_id, aggregate_book_id=aggregate_book_id,
-                title=title, content=content, chapter_index=chapter_index,
-                trace_meta=trace_meta,
-            )
-            if file_result and file_result.get("filePath"):
-                conn.execute(
-                    """
-                    UPDATE aggregate_chapter_tasks
-                    SET content_file_path = ?, updated_at = ?
-                    WHERE chapter_id = ?
-                    """,
-                    (
-                        file_result["filePath"],
-                        now,
-                        chapter_id,
-                    ),
-                )
-            if status == "fallback" and preview_only:
-                self._schedule_preview_retry(conn, chapter_id, now)
+            # Re-check inside the writing transaction: a concurrent pause, archive,
+            # source switch or manual override must invalidate this late result.
+            blocked, _stored = self._chapter_write_guard(conn, **guard_args)
+            if blocked:
+                blocked_again = blocked
             else:
                 conn.execute(
-                    """
-                    UPDATE aggregate_chapter_tasks
-                    SET preview_retry_count = 0, next_retry_time = NULL, updated_at = ?
-                    WHERE chapter_id = ?
-                    """,
-                    (now, chapter_id),
+                    """UPDATE aggregate_chapter_tasks
+                       SET status = ?, content_length = ?, processed_content = '', last_processed_at = ?,
+                           placeholder = 0,
+                           error = '', last_error_code = '', retry_count = 0, next_retry_time = NULL,
+                           trace_hash = ?, policy_snapshot_json = ?, policy_version = COALESCE(policy_version, 1),
+                           source_snapshot_refs_json = ?,
+                           source_alignment_json = ?, fallback_source_id = ?,
+                           manual_supplement = ?, manual_supplement_json = ?,
+                           ai_model = '', deviation_score = 0, ai_self_score = 0,
+                           ai_prompt_tokens = 0, ai_completion_tokens = 0,
+                           source_word_count = ?, primary_source_chapter_url = ?, preview_only = ?,
+                           ai_total_tokens = 0, ai_latency_ms = 0,
+                           updated_at = ?
+                       WHERE chapter_id = ?""",
+                    (status, len(content), now,
+                     trace_hash,
+                     json.dumps(trace_meta, ensure_ascii=False),
+                     json.dumps(snapshot_refs, ensure_ascii=False),
+                     json.dumps(alignment_json, ensure_ascii=False),
+                     fallback_source_id,
+                     1 if is_manual else 0, manual_meta_json,
+                     int(source_word_count or 0), primary_source_chapter_url or "", 1 if preview_only else 0,
+                     now, chapter_id),
                 )
+                file_result = self._write_aggregate_chapter_file(
+                    conn, chapter_id=chapter_id, aggregate_book_id=aggregate_book_id,
+                    title=title, content=content, chapter_index=chapter_index,
+                    trace_meta=trace_meta,
+                    use_versioned_publication=use_versioned_publication,
+                    allow_overwrite_manual=allow_overwrite_manual,
+                    lease=lease,
+                )
+                publication_rejected = False
+                if file_result and file_result.get("written") is False:
+                    blocked_again = str(
+                        file_result.get("reason") or "publication_rejected"
+                    )
+                    publication_rejected = True
+                if file_result and file_result.get("filePath"):
+                    conn.execute(
+                        """
+                        UPDATE aggregate_chapter_tasks
+                        SET content_file_path = ?, updated_at = ?
+                        WHERE chapter_id = ?
+                        """,
+                        (
+                            file_result["filePath"],
+                            now,
+                            chapter_id,
+                        ),
+                    )
+                if publication_rejected:
+                    # Leave the protected/previous row exactly as it was.
+                    conn.rollback()
+                elif status == "fallback" and preview_only:
+                    self._schedule_preview_retry(conn, chapter_id, now)
+                else:
+                    conn.execute(
+                        """
+                        UPDATE aggregate_chapter_tasks
+                        SET preview_retry_count = 0, next_retry_time = NULL, updated_at = ?
+                        WHERE chapter_id = ?
+                        """,
+                        (now, chapter_id),
+                    )
             conn.commit()
+        if blocked_again:
+            self._log_write_blocked(
+                aggregate_book_id=aggregate_book_id,
+                chapter_id=chapter_id,
+                chapter_index=chapter_index,
+                title=title,
+                reason=blocked_again,
+                source_chapter_id=expected_source_chapter_id or source_chapter_id,
+            )
+            return {"written": False, "reason": blocked_again, "chapterId": chapter_id}
         self._refresh_shared_book_state(aggregate_book_id)
         self._log_chapter_result(
             aggregate_book_id=aggregate_book_id,
@@ -4920,6 +6273,11 @@ class AggregateProcessor:
             fallback_source_id=fallback_source_id,
             preview_only=preview_only,
         )
+        return {
+            "written": True,
+            "chapterId": chapter_id,
+            "sourceChapterId": resolved_source_chapter_id,
+        }
 
     def _source_snapshot_refs(self, *, aggregate_book_id: str, chapter_index: int) -> list[dict[str, Any]]:
         if not aggregate_book_id or chapter_index <= 0:
@@ -5111,6 +6469,9 @@ class AggregateProcessor:
         chapter_index: int | None = None,
         chapter_url: str = "",
         trace_meta: dict | None = None,
+        use_versioned_publication: bool = False,
+        allow_overwrite_manual: bool = False,
+        lease: Any = None,
     ) -> dict[str, Any] | None:
         """Persist a processed chapter to the shared library files."""
         contract = self._shared_book_storage_contract()
@@ -5119,17 +6480,107 @@ class AggregateProcessor:
         book_name = self._aggregate_book_name(conn, aggregate_book_id)
         book_author = self._aggregate_book_author(conn, aggregate_book_id)
         storage = self._shared_book_storage()
+        book_dir = storage.shared_book_dir(book_name=book_name, author=book_author)
+        index_path = storage.chapter_index_path(book_name=book_name, author=book_author)
+        metadata_path = storage.metadata_path(book_name=book_name, author=book_author)
+        metadata_payload = self._build_shared_metadata_payload(
+            aggregate_book_id=aggregate_book_id,
+            book_name=book_name,
+            book_author=book_author,
+            conn=conn,
+        )
+        trace_payload = trace_meta or {}
+        resolved_index = int(chapter_index or 0)
+        markdown = storage.render_chapter_markdown(
+            title=title, body=content, trace_payload=trace_payload
+        )
+        final_hash = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+
+        if use_versioned_publication:
+            previous_payload = storage._read_json(index_path) or {}
+            previous_entries = previous_payload.get("chapters")
+            previous_entry = next(
+                (
+                    item
+                    for item in (previous_entries or [])
+                    if isinstance(item, dict)
+                    and int(item.get("index", 0) or 0) == resolved_index
+                ),
+                {},
+            )
+            publish_version = max(1, int(previous_entry.get("publishVersion") or 0) + 1)
+            prepared = storage.prepare_immutable_chapter_file(
+                book_dir=book_dir,
+                chapter_index=resolved_index,
+                title=title,
+                publish_version=publish_version,
+                body=content,
+                trace_payload=trace_payload,
+            )
+            entry = self._build_chapter_index_entry(
+                chapter_index=resolved_index,
+                title=title,
+                file=prepared["file"],
+                trace_payload=trace_payload,
+                content_length=prepared["contentLength"],
+                publish_version=prepared["publishVersion"],
+                final_content_hash=prepared["finalContentHash"],
+            )
+            operation_id = (
+                f"{aggregate_book_id}:{resolved_index}:"
+                f"{prepared['publishVersion']}:{prepared['finalContentHash'][:8]}"
+            )
+            registered = storage.register_chapter_publication(
+                conn,
+                operation_id=operation_id,
+                aggregate_book_id=aggregate_book_id,
+                chapter_index=resolved_index,
+                target_chapter_id=chapter_id,
+                expected_publish_version=int(previous_entry.get("publishVersion") or 0),
+                new_publish_version=int(prepared["publishVersion"]),
+                old_file=str(previous_entry.get("file") or ""),
+                new_file=prepared["file"],
+                old_hash=str(previous_entry.get("finalContentHash") or ""),
+                new_hash=prepared["finalContentHash"],
+                old_status=str(previous_entry.get("status") or ""),
+                new_status=str(entry.get("status") or ""),
+                preview_only=bool(entry.get("previewOnly")),
+                allow_overwrite_manual=allow_overwrite_manual,
+            )
+            if not registered.get("registered"):
+                return {
+                    "filePath": "",
+                    "written": False,
+                    "reason": registered.get("reason", "rejected"),
+                }
+            committed = storage.commit_chapter_index_atomic(
+                conn=conn,
+                operation_id=registered["operationId"],
+                aggregate_book_id=aggregate_book_id,
+                book_dir=book_dir,
+                metadata_payload=metadata_payload,
+                entry={**entry, "chapterId": chapter_id},
+                chapter_trace=trace_payload,
+                lease=lease,
+            )
+            return {
+                "filePath": committed["filePath"],
+                "written": True,
+                "publishVersion": committed["publishVersion"],
+                "finalContentHash": committed["finalContentHash"],
+            }
+
         shared_path = storage.chapter_markdown_path(
             book_name=book_name,
             author=book_author,
-            chapter_index=int(chapter_index or 0),
+            chapter_index=resolved_index,
             title=title,
         )
         storage.write_chapter_file(
             path=shared_path,
             title=title,
             body=content,
-            trace_payload=trace_meta or {},
+            trace_payload=trace_payload,
         )
         conn.execute(
             """
@@ -5139,23 +6590,19 @@ class AggregateProcessor:
             """,
             (str(shared_path), self._now(), chapter_id),
         )
-        metadata_payload = self._build_shared_metadata_payload(
-            aggregate_book_id=aggregate_book_id,
-            book_name=book_name,
-            book_author=book_author,
-            conn=conn,
-        )
         storage.update_chapter_index_entry(
-            chapter_index_path=storage.chapter_index_path(book_name=book_name, author=book_author),
-            metadata_path=storage.metadata_path(book_name=book_name, author=book_author),
+            chapter_index_path=index_path,
+            metadata_path=metadata_path,
             metadata_payload=metadata_payload,
             entry=self._build_chapter_index_entry(
-                chapter_index=int(chapter_index or 0),
+                chapter_index=resolved_index,
                 title=title,
                 file=f"chapters/{shared_path.name}",
-                trace_payload=trace_meta or {},
+                trace_payload=trace_payload,
+                content_length=len(str(content or "").strip()),
+                final_content_hash=final_hash,
             ),
-            chapter_trace=trace_meta or {},
+            chapter_trace=trace_payload,
         )
         return {"filePath": str(shared_path), "written": shared_path.exists()}
 
@@ -5176,6 +6623,9 @@ class AggregateProcessor:
         title: str,
         file: str | None,
         trace_payload: dict[str, Any],
+        content_length: int = 0,
+        publish_version: int = 1,
+        final_content_hash: str = "",
     ) -> dict[str, Any]:
         alignment = trace_payload.get("alignment") if isinstance(trace_payload.get("alignment"), dict) else {}
         primary = trace_payload.get("primarySource") if isinstance(trace_payload.get("primarySource"), dict) else {}
@@ -5193,6 +6643,14 @@ class AggregateProcessor:
             "title": title,
             "file": file,
             "status": trace_payload.get("chapterStatus", "") or "unknown",
+            "previewOnly": bool(trace_payload.get("previewOnly", False)),
+            "proofreadComplete": bool(
+                trace_payload.get("proofreadComplete")
+                or trace_payload.get("chapterStatus") == "proofread_complete"
+            ),
+            "publishVersion": int(publish_version or 0),
+            "finalContentHash": str(final_content_hash or ""),
+            "contentLength": int(content_length or 0),
             **(
                 {"volumeName": str(trace_payload.get("volumeName") or "").strip()}
                 if str(trace_payload.get("volumeName") or "").strip()
@@ -5876,9 +7334,11 @@ class AggregateProcessor:
         source_id: str,
         expected_title: str = "",
         source_chapter_id: str = "",
+        expected_source_book_id: str = "",
     ) -> str:
         if not aggregate_book_id or not chapter_index or not source_id:
             return ""
+        expected_book = str(expected_source_book_id or "").strip()
         with self._conn() as conn:
             if source_chapter_id:
                 # When a specific TOC match is requested the position row may
@@ -5887,7 +7347,7 @@ class AggregateProcessor:
                 # source at the same aggregate position.
                 row = conn.execute(
                     """
-                    SELECT title, clean_content
+                    SELECT title, clean_content, source_book_id
                     FROM aggregate_source_snapshots
                     WHERE aggregate_book_id = ? AND chapter_index = ? AND source_id = ?
                       AND source_chapter_id = ?
@@ -5898,7 +7358,7 @@ class AggregateProcessor:
             else:
                 row = conn.execute(
                     """
-                    SELECT title, clean_content
+                    SELECT title, clean_content, source_book_id
                     FROM aggregate_source_snapshots
                     WHERE aggregate_book_id = ? AND chapter_index = ? AND source_id = ?
                     LIMIT 1
@@ -5909,6 +7369,19 @@ class AggregateProcessor:
             return ""
         snapshot_title = str(row[0] or "")
         content = str(row[1] or "")
+        snapshot_book_id = str(row[2] or "").strip()
+        if expected_book and snapshot_book_id and snapshot_book_id != expected_book:
+            # The same source id now points at another book. Keep the original
+            # snapshot untouched but never reuse it in place.
+            logger.info(
+                "Skipped snapshot with mismatched source book: book=%s chapter=%s source=%s expected=%r actual=%r",
+                aggregate_book_id,
+                chapter_index,
+                source_id,
+                expected_book,
+                snapshot_book_id,
+            )
+            return ""
         if expected_title and self._candidate_title_match_rank(expected_title, snapshot_title) is None:
             logger.info(
                 "Skipped mismatched source snapshot: book=%s chapter=%s source=%s expected=%r actual=%r",
@@ -5956,6 +7429,7 @@ class AggregateProcessor:
         status: str = "",
         word_count_validation: dict[str, Any] | None = None,
         lexicon_result: dict[str, Any] | None = None,
+        source_chapter_id: str = "",
     ) -> dict[str, Any]:
         book = self._library_books().get_book(aggregate_book_id) or {}
         volume_name = ""
@@ -6090,7 +7564,7 @@ class AggregateProcessor:
             "startChapterIndex": book.get("startChapterIndex", 1),
             "primarySource": {
                 "sourceId": primary_source_id,
-                "chapterId": "",
+                "chapterId": str(source_chapter_id or ""),
                 "wordCount": int(source_word_count or 0),
             },
             "primarySourceChapterUrl": primary_source_chapter_url,
@@ -6131,8 +7605,15 @@ class AggregateProcessor:
         content: str,
         aggregate_book_id: str = "",
         chapter_index: int | None = None,
+        allow_remote: bool = False,
     ) -> dict[str, Any]:
-        """Drop mirror-appended 作家说 that already exists in authorReviews."""
+        """Drop mirror-appended 作家说 that already exists in authorReviews.
+
+        Local aggregation must never trigger a network call: without a cached
+        review payload the body is kept untouched (``allow_remote=False`` is the
+        default). Only the explicit reader-facing review path passes
+        ``allow_remote=True``.
+        """
         from app.services.author_say_strip import (
             extract_author_say_texts,
             strip_overlapping_author_say,
@@ -6150,6 +7631,13 @@ class AggregateProcessor:
             return {"content": original, "stripped": False, "removedChars": 0}
 
         reviews = chapter_review_cache.get(review_chapter_id)
+        if reviews is None and not allow_remote:
+            return {
+                "content": original,
+                "stripped": False,
+                "removedChars": 0,
+                "reason": "no_local_reviews",
+            }
         if reviews is None and catalog is not None:
             try:
                 reviews = await catalog.chapter_reviews(review_chapter_id)
@@ -6165,7 +7653,12 @@ class AggregateProcessor:
                     error_message=str(exc),
                     payload={"step": "作家说拉取失败，跳过正文去重", "chapterId": review_chapter_id},
                 )
-                return {"content": original, "stripped": False, "removedChars": 0}
+                return {
+                    "content": original,
+                    "stripped": False,
+                    "removedChars": 0,
+                    "reason": "reviews_fetch_failed",
+                }
 
         author_texts = extract_author_say_texts(reviews)
         if not author_texts:
@@ -6175,6 +7668,30 @@ class AggregateProcessor:
         removed = max(0, len(original) - len(cleaned))
         if removed <= 0 or cleaned == original:
             return {"content": original, "stripped": False, "removedChars": 0}
+        # A strip that empties or guts the body is not trustworthy: keep the
+        # original prose and report it for manual review instead.
+        if not cleaned.strip() or (
+            len(original.strip()) >= 50 and len(cleaned.strip()) < 20
+        ):
+            self._log_chapter_step(
+                aggregate_book_id=aggregate_book_id,
+                chapter_index=chapter_index,
+                title=str(chapter.get("title", "") or ""),
+                event="author_say_strip_reverted",
+                stage="stage1",
+                payload={
+                    "step": "作家说去重结果不可信，已保留原文",
+                    "chapterId": review_chapter_id,
+                    "originalLength": len(original),
+                    "cleanedLength": len(cleaned),
+                },
+            )
+            return {
+                "content": original,
+                "stripped": False,
+                "removedChars": 0,
+                "reason": "unverified_strip_reverted",
+            }
 
         self._log_chapter_step(
             aggregate_book_id=aggregate_book_id,
@@ -6428,12 +7945,16 @@ class AggregateProcessor:
             conn.commit()
             return max(0, int(cursor.rowcount or 0))
 
-    def _refresh_shared_book_state(self, aggregate_book_id: str) -> None:
+    def _refresh_shared_book_state(
+        self, aggregate_book_id: str, *, now: datetime | None = None
+    ) -> None:
+        current = now or self._now_dt()
         should_archive_subscriptions = False
         with self._conn() as conn:
             row = conn.execute(
                 """
-                SELECT start_chapter_index, total_chapters, book_status, status
+                SELECT start_chapter_index, total_chapters, book_status, status,
+                       settings_json
                 FROM aggregate_book_tasks
                 WHERE aggregate_book_id = ?
                 """,
@@ -6445,6 +7966,15 @@ class AggregateProcessor:
             total_chapters = int(row[1] or 0)
             book_status = str(row[2] or "unknown")
             current_status = str(row[3] or "active")
+            settings: dict[str, Any] = {}
+            raw_settings = str(row[4] or "").strip()
+            if raw_settings:
+                try:
+                    parsed = json.loads(raw_settings)
+                except (TypeError, ValueError):
+                    parsed = {}
+                if isinstance(parsed, dict):
+                    settings = parsed
             visible_count = self._visible_processed_count(conn, aggregate_book_id, start_index)
             unfinished_count = int(
                 conn.execute(
@@ -6476,14 +8006,48 @@ class AggregateProcessor:
             configured_threshold = self._library_books().discovery_min_readable_chapters()
             threshold = min(configured_threshold, required) if required > 0 else 0
             search_visibility = "visible" if visible_count >= threshold and threshold > 0 else "hidden"
+            completion_expired = False
+            if book_status == "completed":
+                raw_deadline = str(
+                    settings.get("completionReviewDeadlineAt") or ""
+                ).strip()
+                if raw_deadline:
+                    try:
+                        deadline = datetime.fromisoformat(
+                            raw_deadline.replace("Z", "+00:00")
+                        )
+                    except ValueError:
+                        deadline = None
+                    if deadline is not None:
+                        if deadline.tzinfo is None:
+                            deadline = deadline.replace(tzinfo=timezone.utc)
+                        completion_expired = current >= deadline
             next_status = current_status
             if current_status not in {"paused", "archived"}:
                 next_status = (
                     "archived"
-                    if unfinished_count == 0 and preview_retry_count == 0 and book_status == "completed"
+                    if book_status == "completed"
+                    and (
+                        completion_expired
+                        or (unfinished_count == 0 and preview_retry_count == 0)
+                    )
                     else "active"
                 )
             should_archive_subscriptions = next_status == "archived"
+            if (
+                completion_expired
+                and next_status == "archived"
+                and not settings.get("completionWindowExpiredAt")
+            ):
+                settings["completionWindowExpiredAt"] = current.isoformat()
+                conn.execute(
+                    """
+                    UPDATE aggregate_book_tasks
+                    SET settings_json = ?
+                    WHERE aggregate_book_id = ?
+                    """,
+                    (json.dumps(settings, ensure_ascii=False), aggregate_book_id),
+                )
             conn.execute(
                 """
                 UPDATE aggregate_book_tasks

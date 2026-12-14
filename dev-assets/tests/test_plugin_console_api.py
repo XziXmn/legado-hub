@@ -2145,3 +2145,388 @@ def test_user_access_links_reports_unstored_legacy_code(admin_client):
     )
     assert reset_response.status_code == 200
     assert admin_client.get(f"/api/console/users/{created['userId']}/links").status_code == 200
+
+
+def test_source_capability_health_isolates_capabilities_and_single_half_open_probe():
+    """Only repeated site errors cool a source, and per capability.
+
+    A search failure must not demote the same source's chapter endpoint, exactly
+    one half-open probe may run at a time, and a failed probe backs off
+    exponentially instead of reopening the same window.
+    """
+    from app.services.source_capability_health import (
+        SourceCapabilityHealth,
+        classify_failure_kind,
+    )
+    from app.source_plugins.models import LoadedPlugin, PluginMetadata
+    from app.source_plugins.scheduler import PluginScheduler
+
+    # Failure classification is ordered: proxy, auth, missing chapter, then the
+    # softer outcomes that must never cool a source down.
+    assert classify_failure_kind("PROXY_ERROR", "") == "proxy_error"
+    assert (
+        classify_failure_kind("", "502 bad gateway", proxy_used=True) == "proxy_error"
+    )
+    assert classify_failure_kind("HTTP_ERROR", "403 forbidden") == "auth_error"
+    assert classify_failure_kind("HTTP_ERROR", "404 not found") == "chapter_missing"
+    assert (
+        classify_failure_kind("", "alignment mismatch") == "alignment_reject"
+    )
+    assert classify_failure_kind("", "no update available") == "no_update"
+    assert classify_failure_kind("", "empty result page") == "empty_result"
+    assert classify_failure_kind("HTTP_ERROR", "500 internal error") == "site_error"
+
+    now = [1000.0]
+    health = SourceCapabilityHealth(clock=lambda: now[0])
+
+    for _ in range(3):
+        health.record_failure("s1", "search", failure_kind="site_error")
+    assert health.is_cooling_down("s1", "search") is True
+    assert health.allow_request("s1", "search") == (False, "capability_cooling_down")
+
+    # Other capabilities of the same source stay healthy.
+    for capability in ("toc", "chapter_full", "alignment_pass"):
+        assert health.is_cooling_down("s1", capability) is False
+        assert health.allow_request("s1", capability) == (
+            True,
+            "neutral_new_source",
+        )
+
+    now[0] += 61.0
+    assert health.is_cooling_down("s1", "search") is False
+    assert health.allow_request("s1", "search") == (True, "half_open_probe")
+    # Exactly one half-open probe at a time; a concurrent caller is refused.
+    assert health.allow_request("s1", "search") == (
+        False,
+        "half_open_probe_busy",
+    )
+
+    # A failed probe backs off to the next cooldown level (120s), not 60s again.
+    health.record_failure("s1", "search", failure_kind="site_error")
+    assert health.is_cooling_down("s1", "search") is True
+    assert health.allow_request("s1", "search") == (False, "capability_cooling_down")
+    now[0] += 61.0
+    assert health.allow_request("s1", "search") == (False, "capability_cooling_down")
+    now[0] += 60.0
+    assert health.allow_request("s1", "search") == (True, "half_open_probe")
+    health.record_success("s1", "search", latency_ms=50.0)
+    assert health.is_cooling_down("s1", "search") is False
+    assert health.allow_request("s1", "search") == (True, "healthy")
+
+    # Empty / proxy / auth / missing chapter / alignment / no-update never cool.
+    for index, kind in enumerate(
+        (
+            "empty_result",
+            "proxy_error",
+            "auth_error",
+            "chapter_missing",
+            "alignment_reject",
+            "no_update",
+        )
+    ):
+        source_id = f"s2-{index}"
+        for _ in range(5):
+            health.record_failure(source_id, "search", failure_kind=kind)
+        assert health.is_cooling_down(source_id, "search") is False
+        assert health.allow_request(source_id, "search") == (True, "healthy")
+
+    neutral = health.explain_priority("new_src", "search")
+    assert neutral["score"] == 0.5
+    assert neutral["reason"] == "neutral_new_source"
+    assert health.allow_request("new_src", "search") == (
+        True,
+        "neutral_new_source",
+    )
+    assert health.allow_request("new_src", "search", enabled=False) == (
+        False,
+        "source_disabled",
+    )
+
+    class _Source:
+        async def search(self, ctx, keyword, page):
+            return []
+
+    def make_plugin(plugin_id: str, priority: int) -> LoadedPlugin:
+        metadata = PluginMetadata.from_dict(
+            {
+                "contractVersion": "1.0",
+                "id": plugin_id,
+                "name": plugin_id,
+                "version": "0.1.0",
+                "type": "source",
+                "domains": [f"{plugin_id}.example"],
+                "baseUrls": [f"https://{plugin_id}.example"],
+                "capabilities": ["search"],
+                "auth": {"mode": "none"},
+                "content": {"access": "free"},
+                "rateLimit": {"perHostConcurrency": 1, "minIntervalMs": 0},
+                "tags": [],
+                "priority": priority,
+            }
+        )
+        return LoadedPlugin(
+            metadata=metadata,
+            module=None,
+            source=_Source(),
+            capabilities=["search"],
+        )
+
+    scheduler = PluginScheduler.__new__(PluginScheduler)
+    scheduler.capability_health = health
+    plugins = [
+        make_plugin("p10", 10),
+        make_plugin("p20", 20),
+        make_plugin("p30", 30),
+    ]
+    ordered = [plugin.metadata.id for plugin in scheduler._search_priority_plugins(plugins)]
+    assert ordered == ["p10", "p20", "p30"]
+
+    for _ in range(3):
+        health.record_failure("p10", "search", failure_kind="site_error")
+    reordered = [
+        plugin.metadata.id for plugin in scheduler._search_priority_plugins(plugins)
+    ]
+    assert reordered == ["p20", "p30", "p10"]
+
+
+def _write_fixture_plugin(
+    root,
+    plugin_id: str,
+    *,
+    version: str = "0.1.0",
+    capabilities: tuple[str, ...] = ("search",),
+    source_body: str | None = None,
+) -> None:
+    """Create one minimal, statically valid plugin directory under ``root``."""
+    plugin_dir = root / plugin_id
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    capability_lines = "\n".join(f"  - {cap}" for cap in capabilities)
+    (plugin_dir / "metadata.yaml").write_text(
+        "\n".join(
+            [
+                'contractVersion: "1.0"',
+                f"id: {plugin_id}",
+                f"name: {plugin_id}",
+                "author: test",
+                f"version: {version}",
+                "type: source",
+                "domains:",
+                f"  - {plugin_id}.example",
+                "baseUrls:",
+                f"  - https://{plugin_id}.example",
+                "capabilities:",
+                capability_lines,
+                "auth:",
+                "  mode: none",
+                "content:",
+                "  access: free",
+                "rateLimit:",
+                "  perHostConcurrency: 1",
+                "  minIntervalMs: 0",
+                "tags: []",
+                "enabled: true",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    if source_body is None:
+        methods = "\n".join(
+            f"    async def {cap}(self, ctx, *args, **kwargs):\n        return []"
+            for cap in capabilities
+        )
+        source_body = (
+            "class Source:\n" + methods + "\n"
+            if methods
+            else "class Source:\n    pass\n"
+        )
+    (plugin_dir / "source.py").write_text(source_body, encoding="utf-8")
+
+
+def test_plugin_loader_inspect_states_backup_validate_and_rollback(tmp_path):
+    """Mount/bundled inspection stays read-only and rollback restores one digest."""
+    from app.source_plugins.loader import (
+        PLUGIN_STATE_BUNDLED,
+        PLUGIN_STATE_DISABLED,
+        PLUGIN_STATE_LOCAL_ONLY,
+        PLUGIN_STATE_LOCAL_OVERRIDE,
+        PLUGIN_STATE_PENDING_DIFF,
+        PluginLoader,
+        compute_plugin_digest,
+    )
+
+    host_dir = tmp_path / "host"
+    bundled_dir = tmp_path / "bundled"
+    backups_dir = tmp_path / "backups"
+    host_dir.mkdir()
+    bundled_dir.mkdir()
+
+    # p_bundled: byte-identical host and bundled copies.
+    _write_fixture_plugin(host_dir, "p_bundled")
+    _write_fixture_plugin(bundled_dir, "p_bundled")
+
+    # p_override: host is newer, so the mount wins without a pending diff.
+    _write_fixture_plugin(host_dir, "p_override", version="0.2.0")
+    _write_fixture_plugin(bundled_dir, "p_override", version="0.1.0")
+
+    # p_local: only on the mount.
+    _write_fixture_plugin(host_dir, "p_local")
+
+    # p_pending: the image ships a newer version than the mount.
+    _write_fixture_plugin(host_dir, "p_pending", version="0.1.0")
+    _write_fixture_plugin(bundled_dir, "p_pending", version="0.2.0")
+
+    # p_disabled: present on the mount but switched off by an override.
+    _write_fixture_plugin(host_dir, "p_disabled")
+
+    loader = PluginLoader(plugins_dir=host_dir)
+    loader.load_all()
+    before_ids = set(loader._plugins)
+
+    records = loader.inspect_plugin_states(
+        bundled_dir=bundled_dir,
+        enabled_overrides={"p_disabled": False},
+    )
+    by_id = {record["pluginId"]: record for record in records}
+
+    assert set(by_id) == {
+        "p_bundled",
+        "p_override",
+        "p_local",
+        "p_pending",
+        "p_disabled",
+    }
+    assert all(record["mountAuthoritative"] is True for record in records)
+
+    assert by_id["p_bundled"]["status"] == PLUGIN_STATE_BUNDLED == "bundled"
+    assert by_id["p_bundled"]["baseStatus"] == "bundled"
+    assert by_id["p_bundled"]["changedFiles"] == []
+    assert by_id["p_bundled"]["activeVersion"] == "0.1.0"
+    assert by_id["p_bundled"]["bundledVersion"] == "0.1.0"
+
+    assert (
+        by_id["p_override"]["status"]
+        == PLUGIN_STATE_LOCAL_OVERRIDE
+        == "local_override"
+    )
+    assert by_id["p_override"]["changedFiles"]
+    assert by_id["p_override"]["activeVersion"] == "0.2.0"
+    assert by_id["p_override"]["bundledVersion"] == "0.1.0"
+
+    assert by_id["p_local"]["status"] == PLUGIN_STATE_LOCAL_ONLY == "local_only"
+    assert by_id["p_local"]["changedFiles"] == []
+
+    assert by_id["p_pending"]["status"] == PLUGIN_STATE_PENDING_DIFF == "pending_diff"
+    assert by_id["p_pending"]["changedFiles"]
+    assert by_id["p_pending"]["activeDigest"] != by_id["p_pending"]["bundledDigest"]
+
+    assert by_id["p_disabled"]["status"] == PLUGIN_STATE_DISABLED == "disabled"
+    assert by_id["p_disabled"]["enabled"] is False
+    assert by_id["p_disabled"]["baseStatus"] == "local_only"
+
+    # Cookie/config/__pycache__ never participate in the source digest.
+    digest_dir = host_dir / "p_bundled"
+    before = compute_plugin_digest(digest_dir)["digest"]
+    (digest_dir / "Cookie.json").write_text('{"cookie": "local"}', encoding="utf-8")
+    (digest_dir / "config.json").write_text('{"local": true}', encoding="utf-8")
+    cache_dir = digest_dir / "__pycache__"
+    cache_dir.mkdir(exist_ok=True)
+    (cache_dir / "x.pyc").write_bytes(b"cache")
+    after = compute_plugin_digest(digest_dir)
+    assert after["digest"] == before
+    assert after["fileCount"] == 2
+    assert set(path["path"] for path in after["files"]) == {
+        "metadata.yaml",
+        "source.py",
+    }
+
+    # Static validation: never imports plugin code, never mutates the loader.
+    valid = loader.validate_plugin_dir(host_dir / "p_bundled")
+    assert valid["valid"] is True
+    assert valid["pluginId"] == "p_bundled"
+    assert valid["version"] == "0.1.0"
+    assert valid["errors"] == []
+
+    missing_metadata = tmp_path / "bad_missing_metadata"
+    missing_metadata.mkdir()
+    (missing_metadata / "source.py").write_text(
+        "class Source:\n    async def search(self, ctx, keyword, page):\n        return []\n",
+        encoding="utf-8",
+    )
+    bad = loader.validate_plugin_dir(missing_metadata)
+    assert bad["valid"] is False
+    assert any("metadata.yaml missing" in error for error in bad["errors"])
+
+    bad_syntax = tmp_path / "bad_syntax"
+    _write_fixture_plugin(
+        bad_syntax.parent,
+        bad_syntax.name,
+        source_body="class Source:\n    async def search(self, ctx, keyword, page)\n",
+    )
+    syntax_result = loader.validate_plugin_dir(bad_syntax)
+    assert syntax_result["valid"] is False
+    assert any("syntax error" in error for error in syntax_result["errors"])
+
+    missing_method = tmp_path / "bad_missing_method"
+    _write_fixture_plugin(
+        missing_method.parent,
+        missing_method.name,
+        capabilities=("search", "toc"),
+        source_body=(
+            "class Source:\n"
+            "    async def search(self, ctx, keyword, page):\n"
+            "        return []\n"
+        ),
+    )
+    method_result = loader.validate_plugin_dir(missing_method)
+    assert method_result["valid"] is False
+    assert any("requires method 'toc'" in error for error in method_result["errors"])
+
+    non_async = tmp_path / "bad_non_async"
+    _write_fixture_plugin(
+        non_async.parent,
+        non_async.name,
+        source_body=(
+            "class Source:\n"
+            "    def search(self, ctx, keyword, page):\n"
+            "        return []\n"
+        ),
+    )
+    async_result = loader.validate_plugin_dir(non_async)
+    assert async_result["valid"] is False
+    assert any("must be async" in error for error in async_result["errors"])
+
+    assert set(loader._plugins) == before_ids
+
+    # Backup, damage the tree, roll back: digest matches and local state survives.
+    plugin_dir = host_dir / "p_bundled"
+    (plugin_dir / "Cookie.json").write_text('{"cookie": "original"}', encoding="utf-8")
+    (plugin_dir / "config.json").write_text('{"local": 1}', encoding="utf-8")
+    original_digest = compute_plugin_digest(plugin_dir)["digest"]
+
+    backup = loader.backup_plugin_dir(plugin_dir, backups_dir)
+    assert backup.exists()
+
+    (plugin_dir / "source.py").write_text("def broken(\n", encoding="utf-8")
+    (plugin_dir / "stray.py").write_text("# stray\n", encoding="utf-8")
+    (plugin_dir / "Cookie.json").write_text('{"cookie": "updated"}', encoding="utf-8")
+
+    rollback = loader.rollback_plugin_dir(backup, plugin_dir)
+    assert rollback["restored"] is True
+    assert rollback["reason"] == "ok"
+    assert compute_plugin_digest(plugin_dir)["digest"] == original_digest
+    assert not (plugin_dir / "stray.py").exists()
+    assert json.loads((plugin_dir / "Cookie.json").read_text(encoding="utf-8")) == {
+        "cookie": "updated"
+    }
+    assert json.loads((plugin_dir / "config.json").read_text(encoding="utf-8")) == {
+        "local": 1
+    }
+    assert rollback["preservedFiles"] == ["Cookie.json", "config.json"]
+
+    # A corrupted backup is refused instead of overwriting a good tree.
+    (backup / "source.py").write_text("def broken(\n", encoding="utf-8")
+    refused = loader.rollback_plugin_dir(backup, plugin_dir)
+    assert refused["restored"] is False
+    assert refused["reason"] == "invalid_backup"
+    assert compute_plugin_digest(plugin_dir)["digest"] == original_digest

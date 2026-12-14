@@ -668,7 +668,9 @@ class Catalog:
             "debug": debug,
         }
         response = self._rewrite_toc_response_urls(response)
-        if not debug.get("error"):
+        # Only a real, non-empty live listing may refresh the TOC cache: an
+        # empty body or a stale fallback response must not pin a bad listing.
+        if not debug.get("error") and chapters and not debug.get("cacheHit"):
             self.cache.set_toc(book_id, response)
         return response
 

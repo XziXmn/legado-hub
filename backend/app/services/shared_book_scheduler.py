@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import deque
-from typing import Any, Callable
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
 
 from app.core.app_config import AppConfig
 from app.services.aggregate_processor import AggregateProcessor
@@ -13,12 +15,49 @@ from app.services.shared_book_job_types import SharedBookJobType
 from app.services.shared_book_lock import SharedBookLockError, SharedBookLockService
 from app.services.shared_book_runtime import SharedBookProcessLogger
 from app.services.shared_book_source_map import SharedBookSourceMapService
+from app.services.source_collector import SourceCollector
 
 logger = logging.getLogger(__name__)
 
 BookContext = dict[str, str]
 BookItem = dict[str, Any]
 ManualQueueEntry = tuple[str, str, dict[str, Any] | None]
+MAX_BOOK_CONCURRENCY = 2
+
+
+@dataclass
+class _SchedulerMetrics:
+    """Per-phase timings and back-pressure counters for one scheduler.
+
+    Values accumulate across passes; ``reset()`` clears all of them. The
+    operator-facing snapshot in :meth:`SharedBookScheduler.scheduler_metrics`
+    adds the live concurrency configuration on top.
+    """
+
+    extract_ms: float = 0.0
+    queue_ms: float = 0.0
+    exec_ms: float = 0.0
+    lock_wait_ms: float = 0.0
+    renew_ms: float = 0.0
+    lock_busy_count: int = 0
+    lock_timeout_count: int = 0
+    fallback_count: int = 0
+    queue_depth: int = 0
+    max_queue_depth: int = 0
+    peak_active_books: int = 0
+
+    def reset(self) -> None:
+        self.extract_ms = 0.0
+        self.queue_ms = 0.0
+        self.exec_ms = 0.0
+        self.lock_wait_ms = 0.0
+        self.renew_ms = 0.0
+        self.lock_busy_count = 0
+        self.lock_timeout_count = 0
+        self.fallback_count = 0
+        self.queue_depth = 0
+        self.max_queue_depth = 0
+        self.peak_active_books = 0
 
 
 class SharedBookScheduler:
@@ -36,11 +75,16 @@ class SharedBookScheduler:
         source_map_service: SharedBookSourceMapService | None = None,
         process_logger: SharedBookProcessLogger | None = None,
         enable_process_logging: bool = True,
+        source_collector: SourceCollector | None = None,
+        max_book_concurrency: int | None = None,
     ):
         self.processor = processor or AggregateProcessor()
         self.lock_service = lock_service or SharedBookLockService()
         self.source_map_service = source_map_service or SharedBookSourceMapService()
         self.process_logger = process_logger or SharedBookProcessLogger()
+        self.source_collector = source_collector or SourceCollector(
+            db_path=getattr(self.processor, "db_path", None)
+        )
         self.enable_process_logging = bool(enable_process_logging)
         self.recovery_limit = int(recovery_limit)
         self.periodic_limit = int(periodic_limit)
@@ -58,6 +102,72 @@ class SharedBookScheduler:
         self._manual_pending_entries: set[tuple[str, str]] = set()
         self._initial_source_map_pending_books: set[str] = set()
         self._book_contexts: dict[str, BookContext] = {}
+        self.configured_max_book_concurrency = self._resolve_max_book_concurrency(max_book_concurrency)
+        self._effective_book_concurrency = self.configured_max_book_concurrency
+        self._concurrency_fallback_reason = ""
+        self._metrics = _SchedulerMetrics()
+
+    @staticmethod
+    def _resolve_max_book_concurrency(explicit: int | None) -> int:
+        """Clamp the cross-book limit to the supported 1..2 range.
+
+        ``None`` reads ``search.aggregateBookConcurrency`` so operators can run
+        the documented 1-vs-2 load comparison without touching code. The value
+        is clamped because every additional concurrent book multiplies the
+        upstream request budget of one host.
+        """
+        raw: Any = explicit
+        if raw is None:
+            try:
+                raw = AppConfig.get().search.aggregate_book_concurrency
+            except Exception:
+                raw = 1
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = 1
+        return max(1, min(MAX_BOOK_CONCURRENCY, value))
+
+    def scheduler_metrics(self) -> dict[str, Any]:
+        """Return a shallow snapshot of timings plus the live concurrency state."""
+        metrics = self._metrics
+        return {
+            "extractMs": metrics.extract_ms,
+            "queueMs": metrics.queue_ms,
+            "execMs": metrics.exec_ms,
+            "lockWaitMs": metrics.lock_wait_ms,
+            "renewMs": metrics.renew_ms,
+            "lockBusyCount": metrics.lock_busy_count,
+            "lockTimeoutCount": metrics.lock_timeout_count,
+            "fallbackCount": metrics.fallback_count,
+            "queueDepth": metrics.queue_depth,
+            "maxQueueDepth": metrics.max_queue_depth,
+            "peakActiveBooks": metrics.peak_active_books,
+            "configuredBookConcurrency": self.configured_max_book_concurrency,
+            "effectiveBookConcurrency": self._effective_book_concurrency,
+            "fallbackReason": self._concurrency_fallback_reason,
+        }
+
+    def reset_book_concurrency(self) -> None:
+        """Restore the configured concurrency and clear the fallback reason.
+
+        Counters are preserved; an operator resets after the pressure that
+        caused the fallback has cleared, then re-measures with
+        :meth:`scheduler_metrics`.
+        """
+        self._effective_book_concurrency = self.configured_max_book_concurrency
+        self._concurrency_fallback_reason = ""
+
+    def _mark_concurrency_fallback(self, reason: str) -> None:
+        if self._effective_book_concurrency <= 1 and self._concurrency_fallback_reason:
+            return
+        self._effective_book_concurrency = 1
+        self._concurrency_fallback_reason = reason
+        self._metrics.fallback_count += 1
+        logger.warning(
+            "Shared-book scheduler reduced cross-book concurrency to 1 (%s)",
+            reason,
+        )
 
     def _job_timeout_seconds(self) -> float:
         try:
@@ -253,11 +363,13 @@ class SharedBookScheduler:
             await self._recovery_complete.wait()
 
         effective_limit = int(limit or self.periodic_limit)
+        extract_started = time.perf_counter()
         manual_items = self._drain_manual_queue()
         manual_entry_keys = {
             (book_id, reason) for book_id, reason, _payload in manual_items
         }
         due_items = list(self.processor.list_due_books(limit=effective_limit) or []) if include_due_books else []
+        self._metrics.extract_ms += (time.perf_counter() - extract_started) * 1000.0
 
         scheduled: list[ManualQueueEntry] = []
         seen_book_ids: set[str] = set()
@@ -320,61 +432,65 @@ class SharedBookScheduler:
         processed_items: list[dict[str, Any]] = []
         failed_books = 0
         requeued_books = 0
-        for index, (book_id, trigger, payload) in enumerate(scheduled):
-            if trigger == SharedBookJobType.BOOK_BOOTSTRAP.value and self._should_defer_bootstrap(book_id):
-                self._requeue_manual_entry(book_id, trigger, payload)
-                deferred_bootstrap += 1
-                continue
-            try:
-                processed = await self._process_book(
-                    book_id,
-                    trigger=trigger,
-                    payload=payload,
-                )
-            except asyncio.CancelledError:
-                for pending_book_id, pending_trigger, pending_payload in scheduled[index:]:
-                    if (pending_book_id, pending_trigger) in manual_entry_keys:
-                        self._requeue_manual_entry(
-                            pending_book_id,
-                            pending_trigger,
-                            pending_payload,
-                        )
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Shared-book scheduled item failed: bookId=%s trigger=%s",
-                    book_id,
-                    trigger,
-                    exc_info=True,
-                )
-                if (book_id, trigger) in manual_entry_keys:
-                    self._requeue_manual_entry(book_id, trigger, payload)
-                    requeued_books += 1
-                failed_books += 1
-                processed_items.append(
-                    {
-                        "bookId": book_id,
-                        "trigger": trigger,
-                        "success": False,
-                        "skipped": False,
-                        "error": str(exc),
-                    }
-                )
-                continue
+        lock_busy_count = 0
+        lock_timeout_count = 0
+        self._metrics.queue_depth = len(scheduled)
+        self._metrics.max_queue_depth = max(self._metrics.max_queue_depth, len(scheduled))
 
-            processed_items.append(processed)
-            succeeded = bool(processed.get("success", False))
-            if (book_id, trigger) in manual_entry_keys and not succeeded:
-                self._requeue_manual_entry(book_id, trigger, payload)
-                requeued_books += 1
-            if trigger == SharedBookJobType.BOOK_SOURCE_MAP_REFRESH.value and succeeded:
-                if self._source_map_refresh_completed(book_id):
-                    self._initial_source_map_pending_books.discard(book_id)
-                elif (book_id, trigger) in manual_entry_keys:
+        book_concurrency = max(1, min(MAX_BOOK_CONCURRENCY, self._effective_book_concurrency))
+        if book_concurrency <= 1:
+            for index, (book_id, trigger, payload) in enumerate(scheduled):
+                if trigger == SharedBookJobType.BOOK_BOOTSTRAP.value and self._should_defer_bootstrap(book_id):
                     self._requeue_manual_entry(book_id, trigger, payload)
-                    requeued_books += 1
-            if not succeeded:
-                failed_books += 1
+                    deferred_bootstrap += 1
+                    continue
+                try:
+                    self._metrics.peak_active_books = max(self._metrics.peak_active_books, 1)
+                    stage = await self._process_scheduled_entry(
+                        book_id,
+                        trigger,
+                        payload,
+                        manual_entry_keys=manual_entry_keys,
+                    )
+                except asyncio.CancelledError:
+                    for pending_book_id, pending_trigger, pending_payload in scheduled[index:]:
+                        if (pending_book_id, pending_trigger) in manual_entry_keys:
+                            self._requeue_manual_entry(
+                                pending_book_id,
+                                pending_trigger,
+                                pending_payload,
+                            )
+                    raise
+                processed_items.append(stage["entry"])
+                failed_books += int(stage["failedIncrement"])
+                requeued_books += int(stage["requeueIncrement"])
+                if stage.get("lockBusy"):
+                    lock_busy_count += 1
+                if stage.get("lockTimeout"):
+                    lock_timeout_count += 1
+        else:
+            parallel = await self._run_scheduled_parallel(
+                scheduled,
+                manual_entry_keys=manual_entry_keys,
+                book_concurrency=book_concurrency,
+            )
+            processed_items = parallel["items"]
+            failed_books = parallel["failedBooks"]
+            requeued_books = parallel["requeuedBooks"]
+            lock_busy_count = parallel["lockBusyCount"]
+            lock_timeout_count = parallel["lockTimeoutCount"]
+            deferred_bootstrap += parallel["deferredBootstrap"]
+
+        self._metrics.lock_busy_count += lock_busy_count
+        self._metrics.lock_timeout_count += lock_timeout_count
+        if book_concurrency > 1:
+            self._apply_concurrency_fallback(
+                lock_busy_count=lock_busy_count,
+                lock_timeout_count=lock_timeout_count,
+                failed_books=failed_books,
+                effective_limit=effective_limit,
+                due_count=len(due_items),
+            )
 
         result = {
             "processedBooks": len(processed_items),
@@ -388,12 +504,204 @@ class SharedBookScheduler:
             "failedBooks": failed_books,
             "requeuedBooks": requeued_books,
             "pendingManualBooks": len(self._manual_queue),
+            "lockBusyBooks": lock_busy_count,
+            "lockTimeoutBooks": lock_timeout_count,
+            "effectiveBookConcurrency": self._effective_book_concurrency,
+            "fallbackReason": self._concurrency_fallback_reason,
+            "metrics": self.scheduler_metrics(),
             "items": processed_items,
         }
         if self._startup_periodic_skip_pending:
             self._startup_periodic_skip_pending = False
             self._startup_recovery_processed_books.clear()
         return result
+
+    async def _process_scheduled_entry(
+        self,
+        book_id: str,
+        trigger: str,
+        payload: dict[str, Any] | None,
+        *,
+        manual_entry_keys: set[tuple[str, str]],
+    ) -> dict[str, Any]:
+        """Run one scheduled item and collapse its outcome into increments.
+
+        One failing book must not abort a pass, so every non-cancellation
+        exception becomes a recorded failure with the same requeue rules the
+        serial loop always used.
+        """
+        started_at = time.perf_counter()
+        try:
+            processed = await self._process_book(book_id, trigger=trigger, payload=payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Shared-book scheduled item failed: bookId=%s trigger=%s",
+                book_id,
+                trigger,
+                exc_info=True,
+            )
+            requeued = 0
+            if (book_id, trigger) in manual_entry_keys:
+                self._requeue_manual_entry(book_id, trigger, payload)
+                requeued = 1
+            return {
+                "entry": {
+                    "bookId": book_id,
+                    "trigger": trigger,
+                    "success": False,
+                    "skipped": False,
+                    "error": str(exc),
+                },
+                "failedIncrement": 1,
+                "requeueIncrement": requeued,
+                "lockBusy": False,
+                "lockTimeout": isinstance(exc, (SharedBookLockError, TimeoutError)),
+            }
+        finally:
+            self._metrics.exec_ms += (time.perf_counter() - started_at) * 1000.0
+
+        succeeded = bool(processed.get("success", False))
+        requeued = 0
+        if (book_id, trigger) in manual_entry_keys and not succeeded:
+            self._requeue_manual_entry(book_id, trigger, payload)
+            requeued += 1
+        if trigger == SharedBookJobType.BOOK_SOURCE_MAP_REFRESH.value and succeeded:
+            if self._source_map_refresh_completed(book_id):
+                self._initial_source_map_pending_books.discard(book_id)
+            elif (book_id, trigger) in manual_entry_keys:
+                self._requeue_manual_entry(book_id, trigger, payload)
+                requeued += 1
+        return {
+            "entry": processed,
+            "failedIncrement": 0 if succeeded else 1,
+            "requeueIncrement": requeued,
+            "lockBusy": str(processed.get("reason") or "") == "lock_busy",
+            "lockTimeout": False,
+        }
+
+    async def _run_scheduled_parallel(
+        self,
+        scheduled: list[ManualQueueEntry],
+        *,
+        manual_entry_keys: set[tuple[str, str]],
+        book_concurrency: int,
+    ) -> dict[str, Any]:
+        """Run distinct books in parallel while keeping one writer per book.
+
+        Items are grouped by book id, so a book's bootstrap / source-map /
+        update order never changes. Distinct groups share a bounded slot pool
+        and yield after every item so a long book cannot starve a short one.
+        """
+        groups: dict[str, list[int]] = {}
+        for index, (book_id, _trigger, _payload) in enumerate(scheduled):
+            groups.setdefault(book_id, []).append(index)
+
+        slots: list[dict[str, Any] | None] = [None] * len(scheduled)
+        counters = {
+            "failed": 0,
+            "requeued": 0,
+            "lockBusy": 0,
+            "lockTimeout": 0,
+            "deferredBootstrap": 0,
+        }
+        semaphore = asyncio.Semaphore(book_concurrency)
+        active = 0
+        peak = 0
+
+        async def run_group(indices: list[int]) -> None:
+            nonlocal active, peak
+            for index in indices:
+                book_id, trigger, payload = scheduled[index]
+                if (
+                    trigger == SharedBookJobType.BOOK_BOOTSTRAP.value
+                    and self._should_defer_bootstrap(book_id)
+                ):
+                    self._requeue_manual_entry(book_id, trigger, payload)
+                    counters["deferredBootstrap"] += 1
+                    continue
+                waited_from = time.perf_counter()
+                await semaphore.acquire()
+                self._metrics.queue_ms += (time.perf_counter() - waited_from) * 1000.0
+                try:
+                    active += 1
+                    peak = max(peak, active)
+                    stage = await self._process_scheduled_entry(
+                        book_id,
+                        trigger,
+                        payload,
+                        manual_entry_keys=manual_entry_keys,
+                    )
+                finally:
+                    active -= 1
+                    semaphore.release()
+                slots[index] = stage
+                counters["failed"] += int(stage["failedIncrement"])
+                counters["requeued"] += int(stage["requeueIncrement"])
+                if stage["lockBusy"]:
+                    counters["lockBusy"] += 1
+                if stage["lockTimeout"]:
+                    counters["lockTimeout"] += 1
+                await asyncio.sleep(0)
+
+        tasks = [asyncio.create_task(run_group(indices)) for indices in groups.values()]
+        try:
+            await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for index, slot in enumerate(slots):
+                if slot is not None:
+                    continue
+                pending_book_id, pending_trigger, pending_payload = scheduled[index]
+                if (pending_book_id, pending_trigger) in manual_entry_keys:
+                    self._requeue_manual_entry(
+                        pending_book_id,
+                        pending_trigger,
+                        pending_payload,
+                    )
+            raise
+        finally:
+            self._metrics.peak_active_books = max(
+                self._metrics.peak_active_books,
+                peak,
+            )
+
+        return {
+            "items": [slot["entry"] for slot in slots if slot is not None],
+            "failedBooks": counters["failed"],
+            "requeuedBooks": counters["requeued"],
+            "lockBusyCount": counters["lockBusy"],
+            "lockTimeoutCount": counters["lockTimeout"],
+            "deferredBootstrap": counters["deferredBootstrap"],
+        }
+
+    def _apply_concurrency_fallback(
+        self,
+        *,
+        lock_busy_count: int,
+        lock_timeout_count: int,
+        failed_books: int,
+        effective_limit: int,
+        due_count: int,
+    ) -> None:
+        """Step back to one book when the host shows write-lock pressure.
+
+        The roadmap names a rising lock-timeout trend, a persisting queue and a
+        P95 chase-latency overshoot as signals to return to serial scheduling.
+        The first two are observable here.
+        """
+        if lock_timeout_count > 0:
+            self._mark_concurrency_fallback("lock_timeout")
+            return
+        if lock_busy_count >= 2:
+            self._mark_concurrency_fallback("lock_contention")
+            return
+        backlog = len(self._manual_queue) + int(due_count)
+        if backlog > max(int(effective_limit) * 2, 10) and (failed_books + lock_busy_count) > 0:
+            self._mark_concurrency_fallback("backlog_pressure")
 
     async def run_manual_until_idle(
         self,
@@ -464,7 +772,9 @@ class SharedBookScheduler:
         book_context = self._resolve_book_context(aggregate_book_id, payload=payload)
         book_name = book_context["bookName"]
         author = book_context["author"]
+        lock_started = time.perf_counter()
         lease = self.lock_service.acquire(aggregate_book_id=aggregate_book_id)
+        self._metrics.lock_wait_ms += (time.perf_counter() - lock_started) * 1000.0
         if lease is None:
             if trigger in {
                 SharedBookJobType.BOOK_SOURCE_MAP_REFRESH.value,
@@ -632,6 +942,7 @@ class SharedBookScheduler:
                 break
             except asyncio.TimeoutError:
                 renew = getattr(lease, "renew", None)
+                renew_started = time.perf_counter()
                 try:
                     if callable(renew) and not renew():
                         lease.stop_requested = True
@@ -652,6 +963,8 @@ class SharedBookScheduler:
                     if owner_task is not None and not owner_task.done():
                         owner_task.cancel()
                     break
+                finally:
+                    self._metrics.renew_ms += (time.perf_counter() - renew_started) * 1000.0
 
     def _default_recovery_scanner(self) -> list[BookItem]:
         return list(self.processor.list_due_books(limit=self.recovery_limit) or [])
@@ -668,6 +981,110 @@ class SharedBookScheduler:
         except Exception:
             logger.debug("Failed to resolve shared-book context for %s", aggregate_book_id, exc_info=True)
             return None
+
+    async def collect_due_sources(
+        self,
+        aggregate_book_id: str,
+        *,
+        source_id: str = "",
+        source_book_id: str = "",
+        limit: int = 8,
+        fetch_chapter: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Collect due source chapters without running the aggregator.
+
+        Each enabled source of the book advances on its own state: catalog
+        additions, reorders and chapter bodies are recorded locally, so a book
+        keeps making progress while aggregation is paused or disabled.
+        """
+        book_id = str(aggregate_book_id or "").strip()
+        if not book_id:
+            return {"bookId": "", "collected": 0, "reason": "missing_book_id", "sources": []}
+        if source_id:
+            targets = [(str(source_id), str(source_book_id or ""))]
+        else:
+            targets = self._collector_targets(book_id)
+        if not targets:
+            return {
+                "bookId": book_id,
+                "collected": 0,
+                "reason": "no_enabled_sources",
+                "sources": [],
+            }
+        results: list[dict[str, Any]] = []
+        for target_source_id, target_source_book_id in targets:
+            fetcher = fetch_chapter or self._default_source_chapter_fetcher(target_source_id)
+            result = await self.source_collector.collect_due(
+                aggregate_book_id=book_id,
+                source_id=target_source_id,
+                source_book_id=target_source_book_id,
+                fetch_chapter=fetcher,
+                limit=limit,
+            )
+            results.append(
+                {
+                    "sourceId": target_source_id,
+                    "sourceBookId": target_source_book_id,
+                    **result,
+                }
+            )
+        return {
+            "bookId": book_id,
+            "collected": sum(int(item.get("collected", 0) or 0) for item in results),
+            "failed": sum(int(item.get("failed", 0) or 0) for item in results),
+            "sources": results,
+        }
+
+    def _collector_targets(self, aggregate_book_id: str) -> list[tuple[str, str]]:
+        from app.storage.db import ensure_database_initialized
+
+        db_path = self.processor.db_path
+        ensure_database_initialized(db_path)
+        import sqlite3
+
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT source_id, source_book_id
+                FROM aggregate_book_sources
+                WHERE aggregate_book_id = ? AND enabled = 1
+                ORDER BY CASE role WHEN 'primary' THEN 0 ELSE 1 END, source_id ASC
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+        targets: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            key = (str(row[0] or ""), str(row[1] or ""))
+            if not key[0] or key in seen:
+                continue
+            seen.add(key)
+            targets.append(key)
+        return targets
+
+    def _default_source_chapter_fetcher(self, source_id: str):
+        async def fetch(entry: dict[str, Any]) -> dict[str, Any]:
+            from app.services.book_catalog import BookCatalog
+            from app.source_plugins.id_codec import encode_chapter_id
+
+            raw_url = str(entry.get("rawUrl") or "").strip()
+            if not raw_url:
+                return {"error": "missing_chapter_url"}
+            catalog = BookCatalog()
+            payload = await catalog.chapter(encode_chapter_id(source_id, raw_url))
+            data = payload if isinstance(payload, dict) else {}
+            debug = data.get("debug") if isinstance(data.get("debug"), dict) else {}
+            return {
+                "title": str(data.get("title") or ""),
+                "content": str(data.get("content") or ""),
+                "freshness": "cached"
+                if data.get("cached") or data.get("stale")
+                else "live",
+                "isComplete": not bool(data.get("truncated")),
+                "error": str(debug.get("error") or data.get("error") or ""),
+            }
+
+        return fetch
 
     async def run_source_map_refresh_now(
         self,

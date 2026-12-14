@@ -439,6 +439,100 @@ class UserSubscriptionsService:
             items.append(book)
         return items
 
+    def list_visible_books_for_search(
+        self,
+        user_id: str,
+        *,
+        keyword: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Published, visible shared books for the Reading search page.
+
+        One SQL statement: no per-book ``get_book`` call and no chapter-file
+        read. The current user's active/paused subscriptions sort first, while
+        archived and never-subscribed books still appear without the bonus.
+        """
+        from app.services.live_acceptance import normalize_author_key, normalize_text
+
+        raw_keyword = str(keyword or "").strip()
+        normalized_keyword = normalize_text(raw_keyword)
+        clause = ""
+        params: list[Any] = [user_id]
+        if raw_keyword:
+            clause = """
+              AND (
+                  books.name LIKE ?
+                  OR books.author LIKE ?
+                  OR books.canonical_name LIKE ?
+                  OR books.canonical_author LIKE ?
+              )
+            """
+            like = f"%{raw_keyword}%"
+            author_key = normalize_author_key(raw_keyword) or normalized_keyword
+            params.extend(
+                [like, like, f"%{normalized_keyword}%", f"%{author_key}%"]
+            )
+        params.extend([normalized_keyword, normalized_keyword])
+        params.append(max(1, min(int(limit or 100), 200)))
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT books.aggregate_book_id, books.name, books.author,
+                       books.cover_url, books.intro, books.word_count,
+                       books.book_status, books.total_chapters,
+                       books.processed_chapters, books.visible_processed_chapters,
+                       books.search_visibility_status,
+                       books.last_source_chapter_title, books.updated_at,
+                       subscriptions.status AS subscription_status
+                FROM aggregate_book_tasks AS books
+                LEFT JOIN user_book_subscriptions AS subscriptions
+                  ON subscriptions.aggregate_book_id = books.aggregate_book_id
+                 AND subscriptions.user_id = ?
+                WHERE books.search_visibility_status = 'visible'
+                  AND COALESCE(books.visible_processed_chapters, 0) > 0
+                  {clause}
+                ORDER BY
+                    CASE
+                        WHEN subscriptions.status IN ('active', 'paused') THEN 0
+                        ELSE 1
+                    END ASC,
+                    CASE
+                        WHEN ? <> ''
+                         AND COALESCE(books.canonical_name, '') = ?
+                        THEN 0
+                        ELSE 1
+                    END ASC,
+                    books.updated_at DESC,
+                    books.aggregate_book_id ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            subscription_status = str(row[13] or "")
+            item = {
+                "aggregateBookId": str(row[0] or ""),
+                "name": str(row[1] or ""),
+                "author": str(row[2] or ""),
+                "coverUrl": str(row[3] or ""),
+                "intro": str(row[4] or ""),
+                "wordCount": str(row[5] or ""),
+                "bookStatus": str(row[6] or ""),
+                "totalChapters": int(row[7] or 0),
+                "processedChapters": int(row[8] or 0),
+                "visibleProcessedChapters": int(row[9] or 0),
+                "searchVisibilityStatus": str(row[10] or ""),
+                "lastSourceChapterTitle": str(row[11] or ""),
+                "updatedAt": str(row[12] or ""),
+                "subscriptionStatus": subscription_status,
+            }
+            if subscription_status:
+                item["subscription"] = {"status": subscription_status}
+            items.append(item)
+        return items
+
     def progress(self, subscription: dict[str, Any], library_service: Any) -> dict[str, Any]:
         return library_service.subscription_delivery_summary(
             subscription["aggregateBookId"],

@@ -6,6 +6,7 @@ Follows docs/architecture/source-plugin-contract.md exactly.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -173,6 +174,7 @@ class LoadedPlugin:
     module: Any
     source: Any
     capabilities: list[str] = field(default_factory=list)
+    plugin_dir: Path | None = None
 
 
 @dataclass

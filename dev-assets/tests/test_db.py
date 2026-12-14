@@ -43,6 +43,13 @@ def test_initialize_database(tmp_path: Path) -> None:
         "user_sessions",
         "users",
         "audit_events",
+        "source_sync_states",
+        "source_catalog_entries",
+        "source_chapter_versions",
+        "target_chapter_bindings",
+        "collector_budget_usage",
+        "chapter_publication_journal",
+        "public_book_catalog_index",
     }
     assert expected.issubset(tables)
 
@@ -56,7 +63,7 @@ def test_initialize_database(tmp_path: Path) -> None:
         version = conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'version'"
         ).fetchone()
-        assert version == ("14",)
+        assert version == ("16",)
 
         foreign_keys = conn.execute(
             "PRAGMA foreign_key_list(user_book_subscriptions)"
@@ -190,7 +197,7 @@ def test_v13_upgrade_preserves_users_and_invalidates_raw_sessions(tmp_path: Path
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("SELECT username FROM users WHERE user_id = 'u1'").fetchone() == ("reader",)
         assert conn.execute("SELECT user_id FROM user_sessions WHERE session_id = 's1'").fetchone() is None
-        assert conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone() == ("14",)
+        assert conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone() == ("16",)
         assert conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_book_subscriptions'"
         ).fetchone() == (1,)
@@ -218,7 +225,7 @@ def test_v14_upgrade_backfills_raw_source_snapshot_content(tmp_path: Path) -> No
         ).fetchone() == ("legacy cleaned body",)
         assert conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'version'"
-        ).fetchone() == ("14",)
+        ).fetchone() == ("16",)
 
 
 def test_v10_upgrade_adds_subscription_search_jobs_without_touching_users(
@@ -245,7 +252,7 @@ def test_v10_upgrade_adds_subscription_search_jobs_without_touching_users(
         ).fetchone() == (1,)
         assert conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'version'"
-        ).fetchone() == ("14",)
+        ).fetchone() == ("16",)
 
 
 def test_v11_upgrade_backfills_shared_book_creator_from_create_log(tmp_path: Path) -> None:
@@ -280,7 +287,7 @@ def test_v11_upgrade_backfills_shared_book_creator_from_create_log(tmp_path: Pat
         assert creators == {"b1": "u1", "b2": "u2", "b3": ""}
         assert conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'version'"
-        ).fetchone() == ("14",)
+        ).fetchone() == ("16",)
 
 
 def test_subscription_constraints_and_cascade(tmp_path: Path) -> None:
@@ -321,3 +328,133 @@ def test_subscription_constraints_and_cascade(tmp_path: Path) -> None:
         assert conn.execute(
             "SELECT 1 FROM subscription_search_jobs WHERE job_id = 'j1'"
         ).fetchone() is None
+
+
+def test_v14_upgrade_adds_source_collection_tables(tmp_path: Path) -> None:
+    """A v14 database gains the 0.4.9 collection and publication tables."""
+    db_path = tmp_path / "v15.db"
+    initialize_database(db_path)
+    with sqlite3.connect(db_path) as conn:
+        for table in (
+            "source_sync_states",
+            "source_catalog_entries",
+            "source_chapter_versions",
+            "target_chapter_bindings",
+            "collector_budget_usage",
+            "chapter_publication_journal",
+        ):
+            conn.execute(f"DROP TABLE {table}")
+        conn.execute("UPDATE schema_meta SET value = '14' WHERE key = 'version'")
+        conn.commit()
+
+    initialize_database(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert {
+            "source_sync_states",
+            "source_catalog_entries",
+            "source_chapter_versions",
+            "target_chapter_bindings",
+            "collector_budget_usage",
+            "chapter_publication_journal",
+        }.issubset(tables)
+        assert conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'version'"
+        ).fetchone() == ("16",)
+
+
+def test_v15_upgrade_adds_public_book_catalog_index(tmp_path: Path) -> None:
+    db_path = tmp_path / "v16.db"
+    initialize_database(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TABLE public_book_catalog_index")
+        conn.execute("UPDATE schema_meta SET value = '15' WHERE key = 'version'")
+        conn.commit()
+
+    initialize_database(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'public_book_catalog_index'"
+        ).fetchone() == (1,)
+        indexes = {
+            row[1]
+            for row in conn.execute("PRAGMA index_list(public_book_catalog_index)")
+        }
+        assert {
+            "idx_public_book_catalog_norm_name",
+            "idx_public_book_catalog_simp_name",
+            "idx_public_book_catalog_norm_author",
+            "idx_public_book_catalog_expires",
+        }.issubset(indexes)
+        assert conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'version'"
+        ).fetchone() == ("16",)
+
+
+def test_v15_upgrade_rolls_back_on_failure(tmp_path: Path, monkeypatch) -> None:
+    import app.storage.db as db_module
+
+    db_path = tmp_path / "v15-failure.db"
+    db_module.initialize_database(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TABLE source_sync_states")
+        conn.execute("UPDATE schema_meta SET value = '14' WHERE key = 'version'")
+        conn.commit()
+
+    original = db_module._migrate_book_search_cache
+
+    def fail_after_schema():
+        raise RuntimeError("v15 migration failed")
+
+    monkeypatch.setattr(db_module, "_ensure_users_schema", lambda _conn: fail_after_schema())
+
+    with pytest.raises(RuntimeError, match="v15 migration failed"):
+        db_module.initialize_database(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'version'"
+        ).fetchone() == ("14",)
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_sync_states'"
+        ).fetchone() is None
+
+
+def test_ensure_database_initialized_memoizes_hot_path(tmp_path: Path, monkeypatch) -> None:
+    import app.storage.db as db_module
+
+    db_path = tmp_path / "hot.db"
+    db_module.reset_initialized_db_cache()
+    calls = {"n": 0}
+    original = db_module.initialize_database
+
+    def counting_initialize(path=None):
+        calls["n"] += 1
+        return original(path)
+
+    monkeypatch.setattr(db_module, "initialize_database", counting_initialize)
+    try:
+        first = db_module.ensure_database_initialized(db_path)
+        second = db_module.ensure_database_initialized(db_path)
+        third = db_module.ensure_database_initialized(db_path)
+        assert first == second == third
+        assert calls["n"] == 1
+    finally:
+        db_module.reset_initialized_db_cache()
+
+    # A recreated file is initialized again instead of trusting the stale memo.
+    db_path.unlink()
+    calls["n"] = 0
+    try:
+        db_module.ensure_database_initialized(db_path)
+        assert calls["n"] == 1
+    finally:
+        db_module.reset_initialized_db_cache()

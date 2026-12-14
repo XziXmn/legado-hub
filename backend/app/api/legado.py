@@ -6,6 +6,7 @@ book reader contract remains, backed by the shared library storage.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 from typing import Any
@@ -25,7 +26,10 @@ from app.source_plugins.id_codec import (
 )
 from app.services.reading_reviews import (
     chapter_review_cache,
+    chapter_review_single_flight,
     render_chapter_reviews_html,
+    review_reply_cache,
+    review_reply_single_flight,
 )
 from app.services.user_auth import auth_service
 from app.core.public_security import get_public_base_url, request_uses_https
@@ -283,13 +287,118 @@ def _public_chapter_response(result: dict, *, chapter_id: str) -> dict:
     }
 
 
-async def _chapter_reviews(chapter_id: str, *, catalog: Catalog | None = None) -> dict:
-    cached = chapter_review_cache.get(chapter_id)
+async def _chapter_reviews(
+    chapter_id: str,
+    *,
+    catalog: Catalog | None = None,
+    auth_scope: str = "default",
+) -> dict:
+    """Load chapter reviews once per (chapter, auth scope).
+
+    Concurrent identical loads share one upstream request via single-flight.
+    ``auth_scope="default"`` keeps the plain chapter id as the cache key so
+    existing callers and tests that read ``chapter_review_cache`` directly stay
+    compatible; a reader scope is namespaced so different users never share
+    private review payloads.
+    """
+    cache_key = _chapter_review_cache_key(chapter_id, auth_scope)
+    cached = chapter_review_cache.get(cache_key)
     if cached is not None:
         return cached
-    reviews = await (catalog or Catalog()).chapter_reviews(chapter_id)
-    chapter_review_cache.set(chapter_id, reviews)
+
+    async def _fetch() -> dict:
+        return await (catalog or Catalog()).chapter_reviews(chapter_id)
+
+    reviews = await chapter_review_single_flight.do(cache_key, _fetch)
+    if isinstance(reviews, dict):
+        chapter_review_cache.set(cache_key, reviews)
     return reviews
+
+
+async def _review_replies(
+    chapter_id: str,
+    root_review_id: int,
+    *,
+    page: int = 1,
+    page_size: int = 10,
+    cursor_id: int = 0,
+    catalog: Catalog | None = None,
+    auth_scope: str = "default",
+) -> dict:
+    """Load one reply page with a per-page cache and single-flight shield."""
+    cache_key = (
+        auth_scope or "default",
+        chapter_id,
+        int(root_review_id),
+        int(page),
+        int(page_size),
+        int(cursor_id),
+    )
+    cached = review_reply_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    async def _fetch() -> dict:
+        return await (catalog or Catalog()).review_replies(
+            chapter_id,
+            root_review_id,
+            page=page,
+            page_size=page_size,
+            cursor_id=cursor_id,
+        )
+
+    reply_detail = await review_reply_single_flight.do(cache_key, _fetch)
+    if isinstance(reply_detail, dict):
+        review_reply_cache.set(cache_key, reply_detail)
+    return reply_detail
+
+
+def _chapter_review_cache_key(chapter_id: str, auth_scope: str = "default") -> str:
+    """Namespace review cache entries by reader without breaking plain ids."""
+    scope = str(auth_scope or "default").strip() or "default"
+    if scope == "default":
+        return chapter_id
+    return f"{scope}\n{chapter_id}"
+
+
+def _empty_chapter_reviews_skeleton() -> dict:
+    return {
+        "implemented": True,
+        "paragraphs": {},
+        "chapterEnd": [],
+        "chapterEndHot": [],
+        "authorReviews": [],
+        "hotParagraphReviews": [],
+        "summary": {},
+        "debug": {},
+    }
+
+
+def _call_with_supported_kwargs(func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Call ``func`` with only the keyword arguments its signature accepts.
+
+    Reading helpers gained ``auth_scope``/``cache_only``; test doubles and older
+    monkeypatched stubs may still accept fewer keywords, so unsupported ones are
+    dropped instead of raising ``TypeError``.
+    """
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return func(*args, **kwargs)
+    parameters = signature.parameters.values()
+    if any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    ):
+        return func(*args, **kwargs)
+    accepted = {
+        name
+        for name, parameter in signature.parameters.items()
+        if parameter.kind
+        in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
+    }
+    filtered = {key: value for key, value in kwargs.items() if key in accepted}
+    return func(*args, **filtered)
 
 
 def _purify_chapter_content_for_reading(
@@ -312,12 +421,16 @@ async def _strip_author_say_from_chapter_content(
     chapter_id: str,
     content: str,
     catalog: Catalog | None = None,
+    cache_only: bool = False,
+    auth_scope: str = "default",
 ) -> str:
     """Fetch chapter reviews and strip embedded 作家说 from the body when present.
 
-    Reading path always tries the reviews API (cached via chapter_review_cache).
-    Subscription processing still does durable strip at write time; this covers
-    already-stored chapters and third-party bodies that still carry author notes.
+    Reading path tries the reviews API unless ``cache_only`` is set, which is
+    how the aggregate body path avoids a review request for a chapter the reader
+    never asked about. Subscription processing still does durable strip at write
+    time; this covers already-stored chapters and third-party bodies that still
+    carry author notes.
     """
     from app.services.author_say_strip import (
         extract_author_say_texts,
@@ -326,15 +439,27 @@ async def _strip_author_say_from_chapter_content(
 
     if not content or not content.strip():
         return content
-    try:
-        reviews = await _chapter_reviews(chapter_id, catalog=catalog)
-    except Exception:
-        logger.debug(
-            "author-say strip skipped; reviews unavailable for %s",
-            chapter_id,
-            exc_info=True,
+    if cache_only:
+        reviews = chapter_review_cache.get(
+            _chapter_review_cache_key(chapter_id, auth_scope)
         )
-        return content
+        if not isinstance(reviews, dict):
+            return content
+    else:
+        try:
+            reviews = await _call_with_supported_kwargs(
+                _chapter_reviews,
+                chapter_id,
+                catalog=catalog,
+                auth_scope=auth_scope,
+            )
+        except Exception:
+            logger.debug(
+                "author-say strip skipped; reviews unavailable for %s",
+                chapter_id,
+                exc_info=True,
+            )
+            return content
     if not isinstance(reviews, dict):
         return content
     author_texts = extract_author_say_texts(reviews)
@@ -350,21 +475,27 @@ async def _apply_reading_content_gates(
     source_id: str | None = None,
     catalog: Catalog | None = None,
     apply_purify: bool = True,
+    auth_scope: str = "default",
 ) -> str:
     """Reading delivery gates: optional ad purify, then 作家说 strip.
 
     Direct source reads use purify → author-say. Already-selected aggregate
-    chapters skip phrase-based purify and only apply the author-say boundary.
+    chapters skip phrase-based purify and only apply the author-say boundary from
+    whatever review payload is already cached, so opening a chapter never fans
+    out into review requests on its behalf.
     """
     cleaned = (
         _purify_chapter_content_for_reading(content, source_id=source_id)
         if apply_purify
         else content
     )
-    return await _strip_author_say_from_chapter_content(
+    return await _call_with_supported_kwargs(
+        _strip_author_say_from_chapter_content,
         chapter_id=chapter_id,
         content=cleaned,
         catalog=catalog,
+        cache_only=source_id == VIRTUAL_SOURCE_ID,
+        auth_scope=auth_scope,
     )
 
 
@@ -457,6 +588,7 @@ async def get_chapter(request: Request, chapter_id: str, reviewBubbles: str | No
     source_id, chapter_url = _decode_chapter_identity(chapter_id)
     with reading_access_limiter.guard(user.user_id, "chapter"):
         catalog = Catalog(base_api=get_public_base_url(request))
+        auth_scope = f"user:{user.user_id}"
         if source_id == VIRTUAL_SOURCE_ID:
             shared = library_books_service.legado_chapter(chapter_id)
             if shared is None:
@@ -467,6 +599,7 @@ async def get_chapter(request: Request, chapter_id: str, reviewBubbles: str | No
                 source_id=source_id,
                 catalog=catalog,
                 apply_purify=False,
+                auth_scope=auth_scope,
             )
             shared = {**shared, "content": content}
             result = shared
@@ -484,13 +617,19 @@ async def get_chapter(request: Request, chapter_id: str, reviewBubbles: str | No
                 content=str(result.get("content", "") or ""),
                 source_id=source_id,
                 catalog=catalog,
+                auth_scope=auth_scope,
             )
             result = {**result, "content": content}
         response = _public_chapter_response(result, chapter_id=chapter_id)
         if reviewBubbles == "1":
             try:
                 with reading_access_limiter.guard(user.user_id, "reviews"):
-                    reviews = await _chapter_reviews(chapter_id, catalog=catalog)
+                    reviews = await _call_with_supported_kwargs(
+                        _chapter_reviews,
+                        chapter_id,
+                        catalog=catalog,
+                        auth_scope=auth_scope,
+                    )
                 view_url = f"{get_public_base_url(request)}/api/legado/chapter/{chapter_id}/reviews/view"
                 response["content"] = decorate_legado_max_content(
                     response["content"], reviews, view_url=view_url
@@ -519,7 +658,12 @@ async def get_chapter_reviews(request: Request, chapter_id: str) -> dict:
                 label="章节",
                 target_url=chapter_url,
             )
-        return await _chapter_reviews(chapter_id, catalog=catalog)
+        return await _call_with_supported_kwargs(
+            _chapter_reviews,
+            chapter_id,
+            catalog=catalog,
+            auth_scope=f"user:{user.user_id}",
+        )
 
 
 def _adopt_bearer_session_for_view(request: Request, response: HTMLResponse) -> HTMLResponse:
@@ -581,6 +725,7 @@ async def get_chapter_review_view(
     if paragraphIds is not None and (len(paragraphIds) > 1024 or any(ord(char) < 32 for char in paragraphIds)):
         raise HTTPException(status_code=422, detail="paragraphIds 无效")
 
+    auth_scope = f"user:{user.user_id}"
     with reading_access_limiter.guard(user.user_id, "reviews"):
         catalog = Catalog(base_api=get_public_base_url(request))
         if source_id == VIRTUAL_SOURCE_ID:
@@ -602,57 +747,92 @@ async def get_chapter_review_view(
                 label="章节",
                 target_url=chapter_url,
             )
-            chapter = await catalog.chapter(chapter_id)
-        reviews = await _chapter_reviews(chapter_id, catalog=catalog)
+            # Only a cached title is needed here: opening the review sheet must
+            # not re-fetch the chapter body just to render its heading.
+            cached_getter = getattr(
+                getattr(catalog, "cache", None), "get_chapter", None
+            )
+            cached_chapter = (
+                cached_getter(chapter_id) if callable(cached_getter) else None
+            )
+            chapter = (
+                cached_chapter
+                if isinstance(cached_chapter, dict)
+                else {"title": "本章评论"}
+            )
         paragraph_detail = None
         page_hot_detail = None
         chapter_detail = None
         reply_detail = None
         if parsed_root_review_id is not None:
-            reply_detail = await catalog.review_replies(
+            # A reply page only needs the reply list plus whatever review context
+            # is already cached; it must not trigger a full review load or a
+            # chapter body fetch.
+            reviews = chapter_review_cache.get(
+                _chapter_review_cache_key(chapter_id, auth_scope)
+            )
+            if not isinstance(reviews, dict):
+                reviews = _empty_chapter_reviews_skeleton()
+            reply_detail = await _review_replies(
                 chapter_id,
                 parsed_root_review_id,
                 page=parsed_page,
                 page_size=page_size,
                 cursor_id=cursor_id,
+                catalog=catalog,
+                auth_scope=auth_scope,
             )
             tab = "paragraph"
-        elif paragraphIds:
-            try:
-                parsed_ids = list(dict.fromkeys(
-                    int(value.strip())
-                    for value in paragraphIds.split(",")
-                    if value.strip()
-                ))
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail="paragraphIds 必须是逗号分隔的非负整数") from exc
-            if (
-                not parsed_ids
-                or len(parsed_ids) > 50
-                or any(value < 0 or value > _MAX_NUMERIC_ID for value in parsed_ids)
-            ):
-                raise HTTPException(status_code=422, detail="paragraphIds 数量或取值无效")
-            page_hot_detail = await catalog.page_hot_reviews(
+        else:
+            reviews = await _call_with_supported_kwargs(
+                _chapter_reviews,
                 chapter_id,
-                parsed_ids,
-                page=parsed_page,
-                page_size=page_size,
+                catalog=catalog,
+                auth_scope=auth_scope,
             )
-            tab = "paragraph"
-        elif parsed_paragraph_id is not None:
-            paragraph_detail = await catalog.paragraph_reviews(
-                chapter_id,
-                parsed_paragraph_id,
-                page=parsed_page,
-                page_size=page_size,
-            )
-            tab = "paragraph"
-        elif tab == "chapter" and parsed_page > 1:
-            chapter_detail = await catalog.chapter_say(
-                chapter_id,
-                page=parsed_page,
-                page_size=page_size,
-            )
+            if paragraphIds:
+                try:
+                    parsed_ids = list(
+                        dict.fromkeys(
+                            int(value.strip())
+                            for value in paragraphIds.split(",")
+                            if value.strip()
+                        )
+                    )
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="paragraphIds 必须是逗号分隔的非负整数",
+                    ) from exc
+                if (
+                    not parsed_ids
+                    or len(parsed_ids) > 50
+                    or any(value < 0 or value > _MAX_NUMERIC_ID for value in parsed_ids)
+                ):
+                    raise HTTPException(
+                        status_code=422, detail="paragraphIds 数量或取值无效"
+                    )
+                page_hot_detail = await catalog.page_hot_reviews(
+                    chapter_id,
+                    parsed_ids,
+                    page=parsed_page,
+                    page_size=page_size,
+                )
+                tab = "paragraph"
+            elif parsed_paragraph_id is not None:
+                paragraph_detail = await catalog.paragraph_reviews(
+                    chapter_id,
+                    parsed_paragraph_id,
+                    page=parsed_page,
+                    page_size=page_size,
+                )
+                tab = "paragraph"
+            elif tab == "chapter" and parsed_page > 1:
+                chapter_detail = await catalog.chapter_say(
+                    chapter_id,
+                    page=parsed_page,
+                    page_size=page_size,
+                )
         base_api = get_public_base_url(request)
         review_view_url = f"{base_api}/api/legado/chapter/{chapter_id}/reviews/view"
         return _adopt_bearer_session_for_view(

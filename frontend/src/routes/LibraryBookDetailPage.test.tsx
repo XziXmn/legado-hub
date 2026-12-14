@@ -6,9 +6,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import { executeLibraryBookMaintenanceAction } from "@/lib/library-actions"
 import { LibraryBookDetailPage } from "./LibraryBookDetailPage"
+import { isBookDetailActive } from "@/lib/book-polling"
+
+// jsdom 不提供 ResizeObserver，Radix ScrollArea 需要它。
+class ResizeObserverStub {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+;(window as any).ResizeObserver = (window as any).ResizeObserver || ResizeObserverStub
 
 const authState = vi.hoisted(() => ({ role: "admin" as "admin" | "user" }))
-const logStreamState = vi.hoisted(() => ({ onRecord: undefined as undefined | ((record: { chapterIndex?: number; payload?: Record<string, unknown> }) => void) }))
+const logStreamState = vi.hoisted(() => ({ onRecord: undefined as undefined | ((record: { bookId?: string; chapterIndex?: number; payload?: Record<string, unknown> }) => void) }))
 
 vi.mock("@/lib/auth", () => ({
   useAuth: () => ({ user: { userId: "user-1", username: "tester", role: authState.role } }),
@@ -31,6 +40,9 @@ vi.mock("@/lib/api", () => ({
     refreshLibraryBookSources: vi.fn(),
     repairLibraryBook: vi.fn(),
     rebuildLibraryBook: vi.fn(),
+    previewCrossPositionRecovery: vi.fn(),
+    applyCrossPositionRecovery: vi.fn(),
+    rollbackCrossPositionRecovery: vi.fn(),
     processLibraryBookChapter: vi.fn(),
     deleteLibraryBook: vi.fn(),
     chapter: vi.fn(),
@@ -123,6 +135,22 @@ describe("LibraryBookDetailPage processing settings", () => {
     ;(api.refreshLibraryBookSources as any).mockResolvedValue({ ok: true })
     ;(api.repairLibraryBook as any).mockResolvedValue({ ok: true })
     ;(api.rebuildLibraryBook as any).mockResolvedValue({ ok: true })
+    ;(api.previewCrossPositionRecovery as any).mockResolvedValue({
+      readOnly: true,
+      bookId: "book-1",
+      window: 10,
+      maxBatchSize: 10,
+      summary: {
+        eligibleCount: 0,
+        ineligibleCount: 0,
+        remainingEligibleCount: 0,
+        maxBatchSize: 10,
+        reviewedTargets: 0,
+      },
+      eligibleItems: [],
+      ineligibleItems: [],
+      warnings: [],
+    })
   })
 
   it("lets administrators update the shared processing cadence", async () => {
@@ -511,5 +539,287 @@ describe("LibraryBookDetailPage processing settings", () => {
       expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["library"] })
     })
     confirmDelete.mockRestore()
+  })
+
+  it("does not fake source progress when the catalog total is unknown", async () => {
+    ;(api.libraryBookSummary as any).mockResolvedValueOnce({
+      ...adminBook,
+      sourceMapSummary: [
+        { sourceId: "source-a", sourceName: "书源甲", score: 100, chapterCount: 0, lastChapter: "" },
+      ],
+      sourceSnapshotProgress: {
+        status: "running",
+        sourceCount: 1,
+        completedSourceCount: 0,
+        runningSourceCount: 1,
+        failedSourceCount: 0,
+        totalChapters: 0,
+        fetchedChapters: 12,
+        failedChapters: 0,
+        percent: null,
+        sources: [
+          { sourceId: "source-a", sourceName: "书源甲", status: "loading_toc", totalChapters: 0, matchedChapters: 0, fetchedChapters: 12, failedChapters: 0, percent: null },
+        ],
+      },
+    })
+    renderPage()
+
+    const sources = await screen.findByTestId("candidate-sources-table-boundary")
+    const row = within(sources).getByText("书源甲").closest("tr")
+    expect(row).toHaveAttribute("title", expect.stringContaining("目录总数未知"))
+    expect(within(sources).queryByRole("progressbar")).not.toBeInTheDocument()
+    expect(screen.getByRole("progressbar", { name: "章节处理进度" })).toBeInTheDocument()
+  })
+
+  it("folds admin diagnostics by default and reveals the key metrics", async () => {
+    ;(api.libraryBookSummary as any).mockResolvedValueOnce({
+      ...adminBook,
+      diagnostics: {
+        catalogDiscovered: { positions: 120 },
+        sourceSync: { sourceCount: 1, unknownTotalSourceCount: 0, sources: [] },
+        localAggregation: {
+          eligiblePositions: 120,
+          awaitingInputPositions: 4,
+          identityConflictPositions: 2,
+          syntheticIdentityTasks: 1,
+          selectedPositions: 110,
+          publishedPositions: 100,
+          failedPositions: 3,
+        },
+        fullCoverage: { fullPositions: 96, validPositions: 120, latestFullChapterIndex: 96, latestFullChapterTitle: "第九十六章", continuousReadableThroughIndex: 96, ratio: 0.8 },
+        blocker: { chapterIndex: 97, title: "第九十七章", reason: "等待来源正文" },
+        identityConflicts: [],
+        suspectedNonBodyCount: 2,
+      },
+    })
+    renderPage()
+
+    const details = await screen.findByTestId("book-diagnostics")
+    expect(details).not.toHaveAttribute("open")
+    expect(within(details).getByText("目录已发现")).toBeInTheDocument()
+    expect(within(details).getByText("120 章")).toBeInTheDocument()
+    expect(within(details).getByText("身份冲突")).toBeInTheDocument()
+    expect(within(details).getByText("2 处")).toBeInTheDocument()
+    expect(within(details).getByText(/等待来源正文/)).toBeInTheDocument()
+  })
+
+  it("keeps admin diagnostics out of the ordinary reader view", async () => {
+    authState.role = "user"
+    ;(api.libraryBookSummary as any).mockResolvedValueOnce({
+      ...adminBook,
+      diagnostics: {
+        catalogDiscovered: { positions: 120 },
+        sourceSync: { sourceCount: 1, unknownTotalSourceCount: 0, sources: [] },
+        localAggregation: {
+          eligiblePositions: 120,
+          awaitingInputPositions: 4,
+          identityConflictPositions: 2,
+          syntheticIdentityTasks: 1,
+          selectedPositions: 110,
+          publishedPositions: 100,
+          failedPositions: 3,
+        },
+      },
+    })
+    renderPage()
+
+    await screen.findByText("测试书籍")
+    expect(screen.queryByTestId("book-diagnostics")).not.toBeInTheDocument()
+  })
+
+  it("opens the cross-position recovery dialog for administrators", async () => {
+    const user = userEvent.setup()
+    renderPage()
+
+    await screen.findByText("测试书籍")
+    await user.click(screen.getByRole("button", { name: "更多维护操作" }))
+    await user.click(screen.getByRole("button", { name: "历史复核建议" }))
+
+    await waitFor(() => {
+      expect(api.previewCrossPositionRecovery).toHaveBeenCalledWith("book-1")
+    })
+    expect(await screen.findByText("当前没有满足写回条件的历史缺口。")).toBeInTheDocument()
+  })
+
+  it("keeps the cross-position recovery entry hidden from ordinary users", async () => {
+    authState.role = "user"
+    renderPage()
+
+    await screen.findByText("测试书籍")
+    expect(screen.queryByRole("button", { name: "更多维护操作" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "历史复核建议" })).not.toBeInTheDocument()
+    expect(api.previewCrossPositionRecovery).not.toHaveBeenCalled()
+  })
+
+  it("slows polling to one minute when idle and cuts 60-minute requests by over 80%", async () => {
+    ;(api.libraryBookSummary as any).mockResolvedValue({
+      ...adminBook,
+      totalChapters: 10,
+      processedChapters: 10,
+      visibleProcessedChapters: 10,
+      bookState: {
+        chapterCount: 10,
+        processedChapterCount: 10,
+        readableChapterCount: 10,
+        previewChapterCount: 0,
+        failedChapterCount: 0,
+      },
+    })
+    vi.useFakeTimers()
+    const view = renderPage()
+    try {
+      await vi.waitFor(() => {
+        expect(api.libraryBookSummary).toHaveBeenCalledTimes(1)
+        expect(api.libraryBookChapters).toHaveBeenCalledTimes(1)
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      expect(api.libraryBookSummary).toHaveBeenCalledTimes(1)
+      expect(api.libraryBookChapters).toHaveBeenCalledTimes(1)
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(60 * 60 * 1000) })
+
+      const summaryDelta = (api.libraryBookSummary as any).mock.calls.length - 1
+      const chapterDelta = (api.libraryBookChapters as any).mock.calls.length - 1
+      expect(summaryDelta).toBeGreaterThanOrEqual(59)
+      expect(summaryDelta).toBeLessThanOrEqual(61)
+      expect(chapterDelta).toBeGreaterThanOrEqual(59)
+      expect(chapterDelta).toBeLessThanOrEqual(61)
+      expect(summaryDelta + chapterDelta).toBeLessThanOrEqual(140)
+      expect(summaryDelta + chapterDelta).toBeLessThan(1440 * 0.2)
+    } finally {
+      view.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it("converges within one idle refresh cycle after a missed live event", async () => {
+    const stableBook = {
+      ...adminBook,
+      totalChapters: 10,
+      processedChapters: 10,
+      visibleProcessedChapters: 10,
+      bookState: {
+        chapterCount: 10,
+        processedChapterCount: 10,
+        readableChapterCount: 10,
+        previewChapterCount: 0,
+        failedChapterCount: 0,
+      },
+    }
+    ;(api.libraryBookSummary as any)
+      .mockResolvedValueOnce(stableBook)
+      .mockResolvedValue({ ...stableBook, lastChapterTitle: "第十一章 新更" })
+    vi.useFakeTimers()
+    const view = renderPage()
+    try {
+      await vi.waitFor(() => expect(screen.getByText("测试书籍")).toBeInTheDocument())
+      expect(screen.queryByText("最新: 第十一章 新更")).not.toBeInTheDocument()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+
+      await vi.waitFor(() => {
+        expect(screen.getByText("最新: 第十一章 新更")).toBeInTheDocument()
+      })
+    } finally {
+      view.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it("pauses polling while the page is hidden and refetches once when it returns", async () => {
+    let visibility = "visible"
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    })
+    vi.useFakeTimers()
+    const view = renderPage()
+    try {
+      await vi.waitFor(() => {
+        expect(api.libraryBookSummary).toHaveBeenCalledTimes(1)
+        expect(api.libraryBookChapters).toHaveBeenCalledTimes(1)
+      })
+
+      visibility = "hidden"
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1000) })
+      expect(api.libraryBookSummary).toHaveBeenCalledTimes(1)
+      expect(api.libraryBookChapters).toHaveBeenCalledTimes(1)
+
+      visibility = "visible"
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")) })
+      await vi.waitFor(() => {
+        expect(api.libraryBookSummary).toHaveBeenCalledTimes(2)
+        expect(api.libraryBookChapters).toHaveBeenCalledTimes(2)
+      })
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      await vi.waitFor(() => {
+        expect(api.libraryBookSummary).toHaveBeenCalledTimes(3)
+        expect(api.libraryBookChapters).toHaveBeenCalledTimes(3)
+      })
+    } finally {
+      view.unmount()
+      vi.useRealTimers()
+      delete (document as any).visibilityState
+    }
+  })
+
+  it("coalesces per-book SSE invalidations and ignores records for other books", async () => {
+    const { queryClient } = renderPage()
+    await screen.findByText("测试书籍")
+    const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries")
+    vi.useFakeTimers()
+    try {
+      act(() => {
+        logStreamState.onRecord?.({ bookId: "book-2", payload: { step: "其他书进度" } })
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+      expect(invalidateQueries).not.toHaveBeenCalled()
+      expect(screen.queryByText("其他书进度")).not.toBeInTheDocument()
+
+      act(() => {
+        for (let index = 0; index < 4; index += 1) {
+          logStreamState.onRecord?.({
+            bookId: "book-1",
+            chapterIndex: index + 1,
+            payload: { step: `第 ${index + 1} 步` },
+          })
+        }
+      })
+      expect(screen.getByText("第 4 章 · 第 4 步")).toBeInTheDocument()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+      expect(invalidateQueries).toHaveBeenCalledTimes(2)
+      expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["library", "book", "book-1"] })
+      expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["library", "admin"] })
+    } finally {
+      vi.useRealTimers()
+    }
+
+    const stableReaderBook = {
+      ...adminBook,
+      subscription: { status: "active" as const, startChapterIndex: 1, autoArchiveOnComplete: true },
+      personalProgress: {
+        rangeStartIndex: 1,
+        rangeEndIndex: 10,
+        fullCount: 10,
+        previewCount: 0,
+        failedCount: 0,
+        pendingCount: 0,
+        continuousReadableThroughIndex: 10,
+        coverageRatio: 1,
+      },
+      provisioning: null,
+    }
+    expect(isBookDetailActive(stableReaderBook, { isAdmin: false })).toBe(false)
+    expect(isBookDetailActive({ ...adminBook, status: "paused" }, { isAdmin: true })).toBe(false)
+    expect(isBookDetailActive({ ...adminBook, status: "completed" }, { isAdmin: true })).toBe(false)
+    expect(
+      isBookDetailActive(
+        { ...adminBook, sourceSnapshotProgress: { status: "running", runningSourceCount: 1 } },
+        { isAdmin: true },
+      ),
+    ).toBe(true)
   })
 })

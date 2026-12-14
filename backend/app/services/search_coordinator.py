@@ -24,7 +24,12 @@ from app.services.aggregate_processor import AggregateProcessor
 from app.services.aggregate_virtual_source import aggregate_items_for_groups
 from app.services.bookshelf import record_bookshelf_items
 from app.services.library_books import library_books_service
-from app.services.live_acceptance import candidate_id_for, group_candidates, normalize_text
+from app.services.live_acceptance import candidate_id_for, group_candidates, normalize_text, score_candidate
+from app.services.public_catalog_index import (
+    PublicCatalogIndex,
+    normalize_catalog_key,
+    simplified_catalog_key,
+)
 from app.source_plugins.id_codec import encode_book_id
 from app.source_plugins.models import LoadedPlugin
 from app.source_plugins.scheduler import get_plugin_scheduler
@@ -50,6 +55,8 @@ class SearchJob:
     overall_timeout: bool = False
     stage_boundary: str | None = None
     source_scope: str = ""
+    search_mode: str = "source"
+    isolation_scope: str = ""
 
 
 BOOK_CACHE_TTL_DAYS = 7
@@ -77,6 +84,7 @@ class SearchSession:
     sources: list[dict] = field(default_factory=list)
     source_scope: str = ""
     search_mode: str = "source"  # "source" | "aggregate"
+    isolation_scope: str = ""
     aggregate_phase_started: bool = False
     aggregate_phase_completed: bool = False
 
@@ -87,13 +95,52 @@ class SearchCoordinator:
     MAX_EVENTS_PER_JOB = 500
     PERSIST_INTERVAL_SECONDS = 1.0
     STALE_RUNNING_SECONDS = 90.0
+    TERMINAL_SESSION_TTL_SECONDS = 1800.0
+    TERMINAL_SESSION_MAX_COUNT = 200
+    TERMINAL_SESSION_MAX_BYTES = 16 * 1024 * 1024
+    ACTIVE_STATUSES = frozenset({"pending", "running"})
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        terminal_session_ttl_seconds: float | None = None,
+        terminal_session_max_count: int | None = None,
+        terminal_session_max_bytes: int | None = None,
+    ):
         self.scheduler = get_plugin_scheduler()
         self._jobs: dict[str, SearchJob] = {}
-        self._jobs_by_key: dict[tuple[str, int, str], SearchJob] = {}
+        self._jobs_by_key: dict[tuple, SearchJob] = {}
         self._sessions: dict[str, SearchSession] = {}
+        self._session_touched_at: dict[str, float] = {}
+        self._session_bytes: dict[str, int] = {}
         self._lock = asyncio.Lock()
+
+        self._terminal_session_ttl_seconds = max(
+            0.0,
+            float(
+                self.TERMINAL_SESSION_TTL_SECONDS
+                if terminal_session_ttl_seconds is None
+                else terminal_session_ttl_seconds
+            ),
+        )
+        self._terminal_session_max_count = max(
+            1,
+            self._positive_int(
+                self.TERMINAL_SESSION_MAX_COUNT
+                if terminal_session_max_count is None
+                else terminal_session_max_count,
+                self.TERMINAL_SESSION_MAX_COUNT,
+            ),
+        )
+        self._terminal_session_max_bytes = max(
+            1,
+            self._positive_int(
+                self.TERMINAL_SESSION_MAX_BYTES
+                if terminal_session_max_bytes is None
+                else terminal_session_max_bytes,
+                self.TERMINAL_SESSION_MAX_BYTES,
+            ),
+        )
 
         cfg = AppConfig.get().search
         self._task_sem = asyncio.Semaphore(max(1, cfg.task_concurrency))
@@ -131,13 +178,269 @@ class SearchCoordinator:
         return parsed if parsed > 0 else default
 
     # ------------------------------------------------------------------
+    # Bounded terminal-session retention
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _estimate_payload_bytes(value: Any) -> int:
+        """Cheap size estimate for nested result payloads.
+
+        Walks the structure and sums text lengths plus a small per-node overhead
+        instead of serializing it, so eviction never costs more than the memory
+        it is trying to reclaim.
+        """
+        if value is None:
+            return 0
+        if isinstance(value, str):
+            return len(value.encode("utf-8", "ignore")) + 8
+        if isinstance(value, (bytes, bytearray)):
+            return len(value) + 8
+        if isinstance(value, (bool, int, float)):
+            return 8
+        if isinstance(value, dict):
+            return 16 + sum(
+                SearchCoordinator._estimate_payload_bytes(key)
+                + SearchCoordinator._estimate_payload_bytes(item)
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return 16 + sum(
+                SearchCoordinator._estimate_payload_bytes(item) for item in value
+            )
+        return len(str(value).encode("utf-8", "ignore")) + 8
+
+    def _estimate_session_bytes(
+        self,
+        job: SearchJob | None,
+        session: SearchSession | None,
+    ) -> int:
+        total = 0
+        if session is not None:
+            total += self._estimate_payload_bytes(
+                getattr(session, "live_items", None)
+            )
+            total += self._estimate_payload_bytes(
+                getattr(session, "cached_fallback_items", None)
+            )
+            total += self._estimate_payload_bytes(
+                getattr(session, "aggregate_items", None)
+            )
+            total += self._estimate_payload_bytes(
+                getattr(session, "candidate_groups", None)
+            )
+            total += self._estimate_payload_bytes(getattr(session, "events", None))
+            total += self._estimate_payload_bytes(getattr(session, "sources", None))
+            total += len(str(getattr(session, "keyword", "")).encode("utf-8", "ignore"))
+        if job is not None:
+            total += self._estimate_payload_bytes(getattr(job, "events", None))
+            total += self._estimate_payload_bytes(getattr(job, "result", None))
+            total += self._estimate_payload_bytes(
+                getattr(job, "candidate_groups", None)
+            )
+            total += self._estimate_payload_bytes(getattr(job, "sources", None))
+            total += len(str(getattr(job, "keyword", "")).encode("utf-8", "ignore"))
+        return max(total, 1)
+
+    def _touch_session(
+        self,
+        job_id: str,
+        now: float | None = None,
+        *,
+        recompute: bool = True,
+    ) -> None:
+        """Refresh the recency stamp and size estimate for one job/session."""
+        if not job_id:
+            return
+        job = self._jobs.get(job_id)
+        session = self._sessions.get(job_id)
+        if job is None and session is None:
+            self._session_touched_at.pop(job_id, None)
+            self._session_bytes.pop(job_id, None)
+            return
+        self._session_touched_at[job_id] = float(
+            time.monotonic() if now is None else now
+        )
+        if recompute or job_id not in self._session_bytes:
+            self._session_bytes[job_id] = self._estimate_session_bytes(job, session)
+
+    def _session_status(self, job_id: str) -> str:
+        job = self._jobs.get(job_id)
+        if job is not None:
+            return str(getattr(job, "status", "") or "")
+        session = self._sessions.get(job_id)
+        if session is not None:
+            return str(getattr(session, "status", "") or "")
+        return ""
+
+    def _is_terminal_session(self, job_id: str) -> bool:
+        return self._session_status(job_id) not in self.ACTIVE_STATUSES
+
+    def _evict_session(self, job_id: str) -> None:
+        """Drop one job/session from memory only; SQLite rows stay intact."""
+        self._jobs.pop(job_id, None)
+        self._sessions.pop(job_id, None)
+        self._session_touched_at.pop(job_id, None)
+        self._session_bytes.pop(job_id, None)
+        for key, job in list(self._jobs_by_key.items()):
+            if getattr(job, "job_id", "") == job_id:
+                self._jobs_by_key.pop(key, None)
+
+    def evict_terminal_sessions(self, now: float | None = None) -> int:
+        """Bound in-memory terminal sessions by TTL, count and estimated bytes.
+
+        Active jobs are never evicted, and persistence is never touched: an
+        evicted job can be rebuilt from ``search_jobs`` / ``search_results`` on
+        the next request.
+        """
+        current = float(time.monotonic() if now is None else now)
+        candidates = {
+            job_id
+            for job_id in set(self._jobs) | set(self._sessions)
+            if self._is_terminal_session(job_id)
+        }
+        if not candidates:
+            return 0
+
+        evicted = 0
+        expired = [
+            job_id
+            for job_id in candidates
+            if self._terminal_session_ttl_seconds >= 0
+            and current - self._session_touched_at.get(job_id, current)
+            > self._terminal_session_ttl_seconds
+        ]
+        for job_id in expired:
+            self._evict_session(job_id)
+            candidates.discard(job_id)
+            evicted += 1
+
+        def within_budget() -> bool:
+            if len(candidates) > self._terminal_session_max_count:
+                return False
+            return (
+                sum(self._session_bytes.get(job_id, 0) for job_id in candidates)
+                <= self._terminal_session_max_bytes
+            )
+
+        if within_budget():
+            return evicted
+
+        for job_id in sorted(
+            candidates,
+            key=lambda item: self._session_touched_at.get(item, 0.0),
+        ):
+            if within_budget():
+                break
+            self._evict_session(job_id)
+            candidates.discard(job_id)
+            evicted += 1
+        return evicted
+
+    def _resolve_job_plugins(
+        self,
+        source_ids: list[str] | None,
+        limit: int | None,
+        search_mode: str,
+    ) -> list[LoadedPlugin]:
+        """Resolve the ordered plugin list a job will actually run.
+
+        This is the single place that decides which sources a job covers; the
+        reuse key, creation and lookup all use its result so a search that only
+        ran 1 source can never be reused for a request that asks for 4.
+        """
+        plugins = self.scheduler._enabled_plugins()
+        plugins = self.scheduler._search_priority_plugins(plugins)
+        if source_ids:
+            ids = set(source_ids)
+            plugins = [p for p in plugins if p.metadata.id in ids]
+        elif search_mode in {"aggregate", "subscription"}:
+            # Aggregate/subscription search always includes all sources
+            # (official + third-party).
+            pass
+        else:
+            # Normal search: check global config for official source inclusion.
+            include_official = self._cfg.official_source_in_normal_search
+            if not include_official:
+                plugins = [p for p in plugins if not p.metadata.is_official_source()]
+        if limit is not None:
+            plugins = plugins[: max(1, int(limit))]
+        if search_mode == "subscription":
+            plugins = sorted(plugins, key=lambda p: 0 if p.metadata.is_official_source() else 1)
+        return plugins
+
+    def _job_key(
+        self,
+        *,
+        keyword: str,
+        page: int,
+        search_mode: str,
+        resolved_source_ids: list[str],
+        isolation_scope: str = "",
+    ) -> tuple[str, int, str, tuple[str, ...], str]:
+        """Canonical reuse key: keyword + page + mode + ordered sources + scope."""
+        return (
+            self._normalize_keyword(keyword),
+            int(page),
+            str(search_mode or "source"),
+            tuple(str(source_id) for source_id in resolved_source_ids if str(source_id)),
+            str(isolation_scope or ""),
+        )
+
+    def _job_key_for_job(self, job: SearchJob) -> tuple[str, int, str, tuple[str, ...], str]:
+        return self._job_key(
+            keyword=job.keyword,
+            page=job.page,
+            search_mode=str(getattr(job, "search_mode", "source") or "source"),
+            resolved_source_ids=[
+                str(source.get("sourceId", ""))
+                for source in job.sources
+                if str(source.get("sourceId", ""))
+            ],
+            isolation_scope=str(getattr(job, "isolation_scope", "") or ""),
+        )
+
+    @staticmethod
+    def _is_placeholder_author(author: str) -> bool:
+        from app.services.reading_search_ranking import is_placeholder_author
+
+        return is_placeholder_author(author)
+
+    def is_reading_item_eligible(
+        self,
+        item: dict,
+        keyword: str,
+        *,
+        score_threshold: int | None = None,
+    ) -> bool:
+        """Return whether one item qualifies for the Reading result list.
+
+        The global ``scoreFilter`` is deliberately not lowered: it also guards
+        admin source discovery and subscription candidates. Reading instead
+        accepts an exact author-name hit, which scores 80 before the cached
+        penalty and used to be filtered out even though the user typed that
+        exact author.
+        """
+        if not isinstance(item, dict):
+            return False
+        from app.services.reading_search_ranking import classify_reading_match
+
+        if classify_reading_match(item, keyword).get("eligible"):
+            return True
+        threshold = (
+            self._score_filter_threshold()
+            if score_threshold is None
+            else int(score_threshold)
+        )
+        return int(item.get("score", 0) or 0) >= threshold
+
+    # ------------------------------------------------------------------
     # Schema / persistence helpers
     # ------------------------------------------------------------------
 
     def _conn(self) -> sqlite3.Connection:
-        from app.storage.db import initialize_database
+        from app.storage.db import ensure_database_initialized
 
-        initialize_database(DB_PATH)
+        ensure_database_initialized(DB_PATH)
         return sqlite3.connect(DB_PATH)
 
     def _persist_job(self, job: SearchJob) -> None:
@@ -220,6 +523,7 @@ class SearchCoordinator:
         """Write search results into book_search_cache (TTL 7 days)."""
         if not items:
             return
+        fresh_items: list[dict] = []
         expires_at = datetime.now(timezone.utc).isoformat().replace(
             "T", " "
         ).split(".")[0]  # not used directly; use SQL below
@@ -227,6 +531,11 @@ class SearchCoordinator:
             for item in items:
                 if not isinstance(item, dict):
                     continue
+                if item.get("freshness") == "cached":
+                    # Reading a cached fallback is not a fresh site observation.
+                    # Re-writing it here used to extend its TTL by another week.
+                    continue
+                fresh_items.append(dict(item))
                 source_id = item.get("sourceId", "")
                 raw_book_url = item.get("rawBookUrl") or item.get("bookUrl", "")
                 if not source_id or not raw_book_url:
@@ -262,6 +571,23 @@ class SearchCoordinator:
                     ),
                 )
             conn.commit()
+        if fresh_items:
+            # Public catalog rows follow the same rule: only a real site
+            # observation may refresh a TTL. Failures never break search.
+            try:
+                official_ids = {
+                    str(item.get("sourceId") or "")
+                    for item in fresh_items
+                    if str(item.get("sourceId") or "")
+                    and self._is_official_source_id(str(item.get("sourceId") or ""))
+                }
+                PublicCatalogIndex(db_path=DB_PATH).upsert_from_search_items(
+                    fresh_items,
+                    ttl_days=BOOK_CACHE_TTL_DAYS,
+                    official_source_ids=official_ids,
+                )
+            except Exception:
+                pass
         # Opportunistic cleanup: remove expired entries on every write.
         self._cleanup_expired_cache()
 
@@ -328,6 +654,124 @@ class SearchCoordinator:
             if isinstance(item, dict):
                 items.append(dict(item))
         return items
+
+    def query_fresh_cached_third_party_books(
+        self,
+        keyword: str,
+        *,
+        allowed_source_ids: set[str] | list[str],
+        base_api: str = "",
+        limit: int = 20,
+    ) -> list[dict]:
+        """Return unexpired cached third-party hits re-scored for this keyword.
+
+        Read-only: never rewrites ``book_search_cache`` and never extends its
+        TTL. Historical rows are re-judged against the current keyword because
+        the stored ``score`` may come from a different one.
+        """
+        normalized = normalize_text(keyword)
+        catalog_keyword = normalize_catalog_key(keyword)
+        simplified_keyword = simplified_catalog_key(keyword)
+        allowed = {
+            str(source_id).strip()
+            for source_id in (allowed_source_ids or [])
+            if str(source_id).strip()
+        }
+        if not (normalized or catalog_keyword or simplified_keyword):
+            return []
+        if not allowed:
+            return []
+        allowed = {
+            source_id for source_id in allowed if not self._is_official_source_id(source_id)
+        }
+        if not allowed:
+            return []
+        fetch_limit = max(int(limit or 20) * 4, 80)
+        rows: list[Any] = []
+        if normalized:
+            placeholders = ",".join("?" for _ in allowed)
+            try:
+                with self._conn() as conn:
+                    rows = conn.execute(
+                        f"""
+                        SELECT payload_json, source_id
+                        FROM book_search_cache
+                        WHERE (normalized_name LIKE '%' || ? || '%'
+                               OR normalized_author LIKE '%' || ? || '%')
+                          AND expires_at > datetime('now')
+                          AND last_seen_at IS NOT NULL
+                          AND last_seen_at <> ''
+                          AND source_id IN ({placeholders})
+                        ORDER BY last_seen_at DESC
+                        LIMIT ?
+                        """,
+                        (normalized, normalized, *sorted(allowed), fetch_limit),
+                    ).fetchall()
+            except Exception:
+                rows = []
+
+        score_threshold = self._score_filter_threshold()
+        items: list[dict] = []
+        seen: set[str] = set()
+
+        def _accept(candidate: dict, *, source_id: str = "") -> None:
+            item = dict(candidate)
+            item.pop("score", None)
+            item.pop("scoreReasons", None)
+            item["sourceId"] = str(item.get("sourceId") or source_id or "")
+            score, reasons = score_candidate(item, keyword)
+            item["score"] = score
+            item["scoreReasons"] = reasons
+            item["freshness"] = "cached"
+            if not self.is_reading_item_eligible(
+                item, keyword, score_threshold=score_threshold
+            ):
+                return
+            reading_item = self._reading_item(dict(item), base_api=base_api or None)
+            book_id = str(reading_item.get("bookId") or "")
+            if not book_id or book_id in seen:
+                return
+            seen.add(book_id)
+            items.append(reading_item)
+
+        for row in rows:
+            payload_json, source_id = row[0], row[1]
+            if not payload_json:
+                continue
+            try:
+                raw_item = json.loads(payload_json)
+            except Exception:
+                continue
+            if not isinstance(raw_item, dict):
+                continue
+            _accept(raw_item, source_id=str(source_id or ""))
+
+        # The public catalog is read-only: it never renews an expired row and
+        # never falls back to a stale TTL. A failure must not break search.
+        try:
+            catalog_items = PublicCatalogIndex(db_path=DB_PATH).search(
+                keyword,
+                base_api=base_api,
+                allowed_source_ids=allowed,
+                limit=fetch_limit,
+            )
+        except Exception:
+            catalog_items = []
+        for catalog_item in catalog_items:
+            _accept(catalog_item)
+
+        items.sort(
+            key=lambda entry: (
+                -int(entry.get("score", 0) or 0),
+                1 if entry.get("catalogMatchBasis") == "simplified" else 0,
+                str(entry.get("name", "") or ""),
+            )
+        )
+        return items[: max(1, min(int(limit or 20), 100))]
+
+    def _is_official_source_id(self, source_id: str) -> bool:
+        plugin = self._plugin_for(source_id)
+        return bool(plugin and plugin.metadata.is_official_source())
 
     def _query_source_cache(
         self, keyword: str, source_id: str, limit: int = 5
@@ -477,10 +921,10 @@ class SearchCoordinator:
         )
         self._reconstruct_job_result(job)
         self._jobs[job.job_id] = job
-        if job.status in {"pending", "running"}:
-            self._jobs_by_key[
-                (self._normalize_keyword(job.keyword), job.page, scope)
-            ] = job
+        if job.status in {"pending", "running"} and job.sources:
+            self._jobs_by_key[self._job_key_for_job(job)] = job
+        self._touch_session(job.job_id)
+        self.evict_terminal_sessions()
         return job
 
 
@@ -495,6 +939,7 @@ class SearchCoordinator:
         source_ids: list[str] | None = None,
         limit: int | None = None,
         search_mode: str = "source",
+        isolation_scope: str = "",
     ) -> SearchJob:
         """Create a search job.  Always starts a live search.
 
@@ -502,26 +947,61 @@ class SearchCoordinator:
         - "source" for normal source search
         - "aggregate" for AI aggregate mode (runs source search first, then aggregates)
         - "subscription" for book-card subscription search (includes official sources, no aggregate result mode)
-        """
-        normalized = self._normalize_keyword(keyword)
-        scope = self._scope_key(source_ids)
-        key = (normalized, page, scope)
 
-        # Reuse an active session if one exists for the same key AND same mode.
+        ``isolation_scope`` keeps per-user Reading sessions apart even when the
+        keyword and source set are identical.
+        """
+        resolved_plugins = self._resolve_job_plugins(source_ids, limit, search_mode)
+        resolved_ids = [plugin.metadata.id for plugin in resolved_plugins]
+        key = self._job_key(
+            keyword=keyword,
+            page=page,
+            search_mode=search_mode,
+            resolved_source_ids=resolved_ids,
+            isolation_scope=isolation_scope,
+        )
+
+        existing = self._jobs_by_key.get(key)
+        if existing and existing.status in {"pending", "running"}:
+            refreshed = self.get_job(existing.job_id)
+            if refreshed and refreshed.status in {"pending", "running"}:
+                return refreshed
+
+        # A session may outlive its key entry; reuse it only when the complete
+        # key (mode, ordered sources and that session's own isolation scope)
+        # matches. Using the incoming scope here would leak across users.
         for session in self._sessions.values():
+            if session.status not in {"running", "pending"}:
+                continue
             if (
-                session.status in {"running", "pending"}
-                and self._normalize_keyword(session.keyword) == normalized
-                and session.page == page
-                and session.source_scope == scope
-                and session.search_mode == search_mode
+                self._job_key(
+                    keyword=session.keyword,
+                    page=session.page,
+                    search_mode=session.search_mode,
+                    resolved_source_ids=[
+                        str(source.get("sourceId", ""))
+                        for source in session.sources
+                        if str(source.get("sourceId", ""))
+                    ],
+                    isolation_scope=session.isolation_scope,
+                )
+                != key
             ):
-                job = self._jobs.get(session.job_id)
-                if job:
-                    return job
+                continue
+            job = self._jobs.get(session.job_id)
+            if job:
+                return job
 
         # Create fresh job.
-        job = self._create_job(keyword, page, source_ids, limit, search_mode)
+        job = self._create_job(
+            keyword,
+            page,
+            source_ids,
+            limit,
+            search_mode,
+            isolation_scope=isolation_scope,
+            resolved_plugins=resolved_plugins,
+        )
         self._jobs[job.job_id] = job
         self._jobs_by_key[key] = job
         self._persist_job(job)
@@ -536,10 +1016,13 @@ class SearchCoordinator:
             created_at=time.time(),
             deadline_at=time.time() + overall_timeout,
             sources=list(job.sources),
-            source_scope=scope,
+            source_scope=self._scope_key(resolved_ids),
             search_mode=search_mode,
+            isolation_scope=isolation_scope,
         )
         self._sessions[job.job_id] = session
+        self._touch_session(job.job_id)
+        self.evict_terminal_sessions()
 
         # Always start live search in the background.
         self._emit_event(
@@ -563,6 +1046,7 @@ class SearchCoordinator:
     def get_job(self, job_id: str) -> SearchJob | None:
         job = self._jobs.get(job_id)
         if job is not None:
+            self._touch_session(job_id, recompute=False)
             return job
         return self._load_job(job_id)
 
@@ -575,15 +1059,29 @@ class SearchCoordinator:
         job_id: str,
         base_api: str | None = None,
         include_official_sources: bool = True,
+        reading_author_match: bool = False,
+        include_library_injection: bool = True,
     ) -> dict | None:
         """Render a session into the API response shape.
 
         For source mode: returns live_items + cached_fallback_items.
         For aggregate mode: returns aggregate_items only.
+
+        ``reading_author_match`` selects the Reading admission rule (an exact
+        author-name hit qualifies even below the global score filter). Admin
+        callers keep the strict score threshold.
+
+        ``include_library_injection`` lets the Reading search path skip the
+        second library merge when the caller already produced those rows.
         """
         session = self._sessions.get(job_id)
         if not session:
-            return None
+            return self._reconstruct_session_snapshot(
+                job_id,
+                base_api=base_api,
+                reading_author_match=reading_author_match,
+            )
+        self._touch_session(job_id, recompute=False)
         score_threshold = self._score_filter_threshold()
 
         is_aggregate = session.search_mode == "aggregate"
@@ -597,33 +1095,26 @@ class SearchCoordinator:
             ]
             candidate_groups = session.candidate_groups or []
         else:
-            # Source mode: return source items (live + cached fallback).
-            all_source = list(session.live_items) + list(session.cached_fallback_items)
-            all_source.sort(key=lambda x: (-x.get("score", 0), x.get("name", "")))
-            items = []
-            for item in all_source:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("score", 0) < score_threshold:
-                    continue
-                source_id = item.get("sourceId", "")
-                plugin = self._plugin_for(source_id)
-                if not include_official_sources and plugin and plugin.metadata.is_official_source():
-                    continue
-                items.append(self._reading_item(dict(item), base_api=base_api))
-            candidate_groups = session.candidate_groups or group_candidates(items, session.keyword)
-            injected_items = library_books_service.build_search_injected_items_for_groups(
-                candidate_groups,
+            items = self._visible_source_items(
+                session,
                 base_api=base_api,
-                score_bonus=self._cfg.official_source_bonus,
+                include_official_sources=include_official_sources,
+                reading_author_match=reading_author_match,
             )
-            if not injected_items:
-                injected_items = library_books_service.build_search_injected_items_for_keyword(
-                    session.keyword,
+            candidate_groups = session.candidate_groups or group_candidates(items, session.keyword)
+            if include_library_injection:
+                injected_items = library_books_service.build_search_injected_items_for_groups(
+                    candidate_groups,
                     base_api=base_api,
                     score_bonus=self._cfg.official_source_bonus,
                 )
-            items.extend([self._reading_item(dict(item), base_api=base_api) for item in injected_items])
+                if not injected_items:
+                    injected_items = library_books_service.build_search_injected_items_for_keyword(
+                        session.keyword,
+                        base_api=base_api,
+                        score_bonus=self._cfg.official_source_bonus,
+                    )
+                items.extend([self._reading_item(dict(item), base_api=base_api) for item in injected_items])
             items.sort(key=lambda x: (-x.get("score", 0), x.get("name", ""), x.get("sourceName", "") or x.get("sourceId", "")))
 
         debug = {
@@ -636,6 +1127,7 @@ class SearchCoordinator:
             "timeoutSeconds": self._cfg.overall_timeout_seconds,
             "scoreFilter": score_threshold,
             "searchMode": session.search_mode,
+            "readingAuthorMatch": reading_author_match,
             "aggregatePhaseStarted": session.aggregate_phase_started,
             "aggregatePhaseCompleted": session.aggregate_phase_completed,
         }
@@ -662,6 +1154,153 @@ class SearchCoordinator:
             "candidateGroups": candidate_groups,
             "debug": debug,
         }
+
+    def _reconstruct_session_snapshot(
+        self,
+        job_id: str,
+        *,
+        base_api: str | None = None,
+        reading_author_match: bool = False,
+    ) -> dict | None:
+        """Rebuild a read-only snapshot for a job evicted from memory.
+
+        Terminal jobs stay in SQLite forever; only the in-memory copy is
+        bounded. Rebuilding keeps the API response shape identical, with an
+        explicit ``reconstructedFromPersistence`` marker so the UI can tell a
+        rebuilt snapshot from a live one.
+        """
+        job = self._load_job(job_id)
+        if job is None:
+            return None
+        raw_result = job.result if isinstance(job.result, dict) else {}
+        items = [
+            self._reading_item(dict(item), base_api=base_api)
+            for item in (raw_result.get("items") or [])
+            if isinstance(item, dict)
+        ]
+        candidate_groups = list(
+            raw_result.get("candidateGroups") or job.candidate_groups or []
+        )
+        debug = dict(raw_result.get("debug") or {})
+        debug["liveSearchCompleted"] = job.status not in {"running", "pending"}
+        debug["reconstructedFromPersistence"] = True
+        debug.setdefault("sourceCount", len(job.sources))
+        debug.setdefault("attemptedCount", job.completed_count)
+        debug.setdefault("successCount", job.success_count)
+        debug.setdefault("errorCount", job.error_count)
+        debug.setdefault("timeoutCount", job.timeout_count)
+        debug.setdefault("readingAuthorMatch", reading_author_match)
+        return {
+            "implemented": True,
+            "keyword": job.keyword,
+            "page": job.page,
+            "jobId": job.job_id,
+            "status": job.status,
+            "liveSearchPending": False,
+            "sourceCount": debug.get("sourceCount", len(job.sources)),
+            "completedCount": job.completed_count,
+            "successCount": job.success_count,
+            "errorCount": job.error_count,
+            "timeoutCount": job.timeout_count,
+            "elapsedMs": job.elapsed_ms,
+            "result": {
+                "items": items,
+                "candidateGroups": candidate_groups,
+                "debug": debug,
+            },
+            "items": items,
+            "candidateGroups": candidate_groups,
+            "debug": debug,
+        }
+
+    def _visible_source_items(
+        self,
+        session: SearchSession,
+        *,
+        base_api: str | None = None,
+        include_official_sources: bool = True,
+        reading_author_match: bool = False,
+    ) -> list[dict]:
+        """Return the display-ready third-party items for one session.
+
+        Live and cached fallback rows go through the same admission rule, the
+        same ``bookId`` construction and the same de-duplication. A fresh live
+        row wins over a cached row for the same ``bookId``.
+        """
+        score_threshold = self._score_filter_threshold()
+        live_items = [item for item in session.live_items if isinstance(item, dict)]
+        cached_items = [
+            item for item in session.cached_fallback_items if isinstance(item, dict)
+        ]
+        live_items.sort(key=lambda x: (-x.get("score", 0), x.get("name", "")))
+        cached_items.sort(key=lambda x: (-x.get("score", 0), x.get("name", "")))
+
+        items: list[dict] = []
+        seen_book_ids: set[str] = set()
+        for bucket in (live_items, cached_items):
+            from_cache = bucket is cached_items
+            for item in bucket:
+                if reading_author_match:
+                    if not self.is_reading_item_eligible(
+                        item, session.keyword, score_threshold=score_threshold
+                    ):
+                        continue
+                elif int(item.get("score", 0) or 0) < score_threshold:
+                    continue
+                source_id = str(item.get("sourceId", "") or "")
+                plugin = self._plugin_for(source_id)
+                if (
+                    not include_official_sources
+                    and plugin
+                    and plugin.metadata.is_official_source()
+                ):
+                    continue
+                reading_item = self._reading_item(dict(item), base_api=base_api)
+                if from_cache:
+                    # Ordering only: stripped again before the list is returned.
+                    reading_item["_fromCache"] = True
+                book_id = str(reading_item.get("bookId", "") or "")
+                if book_id:
+                    if book_id in seen_book_ids:
+                        continue
+                    seen_book_ids.add(book_id)
+                items.append(reading_item)
+        if not reading_author_match:
+            return items
+        from app.services.reading_search_ranking import (
+            MAX_TIER4_AUTHOR_PARTIAL_ITEMS,
+            rank_reading_items,
+        )
+
+        ranked = rank_reading_items(
+            items,
+            session.keyword,
+            max_tier4=MAX_TIER4_AUTHOR_PARTIAL_ITEMS,
+            fallback_score_threshold=score_threshold,
+            drop_unmatched=True,
+        )
+        return [
+            {key: value for key, value in item.items() if not str(key).startswith("_")}
+            for item in ranked
+        ]
+
+    def reading_visible_items(
+        self,
+        job_id: str,
+        *,
+        base_api: str | None = None,
+        include_official_sources: bool = False,
+    ) -> list[dict]:
+        """Reading-only view used by the wait loop and page snapshots."""
+        session = self._sessions.get(job_id)
+        if not session:
+            return []
+        return self._visible_source_items(
+            session,
+            base_api=base_api,
+            include_official_sources=include_official_sources,
+            reading_author_match=True,
+        )
 
     def list_jobs(self, limit: int = 20) -> list[dict]:
         limit = max(1, min(int(limit or 20), 100))
@@ -702,7 +1341,19 @@ class SearchCoordinator:
         job = self.get_job(job_id)
         if not job:
             return []
-        return job.events[after_index:]
+        if job.events:
+            return job.events[after_index:]
+        if job.status not in self.ACTIVE_STATUSES and job.result is not None:
+            if after_index <= 0:
+                return [
+                    {
+                        "type": "snapshot_fallback",
+                        "jobId": job.job_id,
+                        "status": job.status,
+                        "result": job.result,
+                    }
+                ]
+        return []
 
     def _candidate_sources(self, job: SearchJob):
         """Yield candidate groups from live results and final result."""
@@ -765,15 +1416,33 @@ class SearchCoordinator:
         if session:
             session.cancel_requested = True
             session.status = "cancelled"
+        key = self._job_key_for_job(job)
+        if self._jobs_by_key.get(key) is job:
+            self._jobs_by_key.pop(key, None)
+        self._touch_session(job_id)
+        self.evict_terminal_sessions()
         return True
 
     def find_active_job(
-        self, keyword: str, page: int = 1, source_ids: list[str] | None = None
+        self,
+        keyword: str,
+        page: int = 1,
+        source_ids: list[str] | None = None,
+        *,
+        limit: int | None = None,
+        search_mode: str = "source",
+        isolation_scope: str = "",
     ) -> SearchJob | None:
-        key = (
-            self._normalize_keyword(keyword),
-            page,
-            self._scope_key(source_ids),
+        resolved_ids = [
+            plugin.metadata.id
+            for plugin in self._resolve_job_plugins(source_ids, limit, search_mode)
+        ]
+        key = self._job_key(
+            keyword=keyword,
+            page=page,
+            search_mode=search_mode,
+            resolved_source_ids=resolved_ids,
+            isolation_scope=isolation_scope,
         )
         job = self._jobs_by_key.get(key)
         if job and job.status in {"pending", "running"}:
@@ -829,30 +1498,20 @@ class SearchCoordinator:
         source_ids: list[str] | None,
         limit: int | None,
         search_mode: str = "source",
+        *,
+        isolation_scope: str = "",
+        resolved_plugins: list[LoadedPlugin] | None = None,
     ) -> SearchJob:
-        plugins = self.scheduler._enabled_plugins()
-        plugins = self.scheduler._search_priority_plugins(plugins)
-        if source_ids:
-            ids = set(source_ids)
-            plugins = [p for p in plugins if p.metadata.id in ids]
-        elif search_mode in {"aggregate", "subscription"}:
-            # Aggregate/subscription search always includes all sources
-            # (official + third-party).
-            pass
-        else:
-            # Normal search: check global config for official source inclusion.
-            include_official = self._cfg.official_source_in_normal_search
-            if not include_official:
-                plugins = [p for p in plugins if not p.metadata.is_official_source()]
-        if limit is not None:
-            plugins = plugins[: max(1, int(limit))]
-        if search_mode == "subscription":
-            plugins = sorted(plugins, key=lambda p: 0 if p.metadata.is_official_source() else 1)
+        plugins = (
+            resolved_plugins
+            if resolved_plugins is not None
+            else self._resolve_job_plugins(source_ids, limit, search_mode)
+        )
         sources = [
             {"sourceId": p.metadata.id, "bookSourceName": p.metadata.name, "proxyMode": "auto"}
             for p in plugins
         ]
-        scope = self._scope_key(source_ids)
+        scope = self._scope_key([p.metadata.id for p in plugins])
         return SearchJob(
             job_id=str(uuid.uuid4()),
             keyword=self._normalize_keyword(keyword),
@@ -861,6 +1520,8 @@ class SearchCoordinator:
             created_at=time.time(),
             sources=sources,
             source_scope=scope,
+            search_mode=search_mode,
+            isolation_scope=isolation_scope,
         )
 
     def resolve_sources(
@@ -1111,6 +1772,69 @@ class SearchCoordinator:
         async with self._task_sem:
             await self._run_job_inner(job)
 
+    @staticmethod
+    def _dedupe_stage_sources(
+        *stages: list[dict],
+    ) -> tuple[list[dict], ...]:
+        """Assign each ``sourceId`` to exactly one stage, highest priority first.
+
+        A source can be classified as fast in one run and browser in another; a
+        job must still issue exactly one request per source.
+        """
+        seen: set[str] = set()
+        deduped: list[list[dict]] = []
+        for stage in stages:
+            kept: list[dict] = []
+            for source in stage:
+                source_id = str(source.get("sourceId", ""))
+                if source_id and source_id in seen:
+                    continue
+                if source_id:
+                    seen.add(source_id)
+                kept.append(source)
+            deduped.append(kept)
+        return tuple(deduped)
+
+    @staticmethod
+    async def _cancel_in_flight(
+        in_flight: dict[str, tuple[asyncio.Task, dict]],
+    ) -> None:
+        tasks = [task for task, _source in in_flight.values() if not task.done()]
+        in_flight.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _harvest_task(
+        self,
+        job: SearchJob,
+        task: asyncio.Task,
+        src_info: dict,
+        items: list[dict],
+        errors: list[dict],
+    ) -> None:
+        """Collect one finished source task without failing the whole stage."""
+        if task.cancelled():
+            return
+        exception = task.exception()
+        if exception is not None:
+            source_id = str(src_info.get("sourceId", ""))
+            errors.append(
+                {
+                    "sourceId": source_id,
+                    "code": "PLUGIN_RUNTIME_ERROR",
+                    "message": str(exception),
+                    "error": str(exception),
+                }
+            )
+            job.completed_count += 1
+            job.error_count += 1
+            return
+        result = task.result()
+        if isinstance(result, dict):
+            self._process_source_result(job, result, items, errors)
+
     async def _run_job_inner(self, job: SearchJob) -> None:
         if job.status == "cancelled":
             self._persist_job(job)
@@ -1131,6 +1855,17 @@ class SearchCoordinator:
 
         sources = job.sources
         fast_sources, normal_sources, browser_sources = self._classify_sources(sources)
+        fast_sources, normal_sources, browser_sources = self._dedupe_stage_sources(
+            fast_sources,
+            normal_sources,
+            browser_sources,
+        )
+
+        # Sources still running when a stage boundary lands stay registered here
+        # and are observed by the next stage instead of being cancelled and
+        # restarted (a restart would double every upstream request).
+        in_flight: dict[str, tuple[asyncio.Task, dict]] = {}
+        completed_source_ids: set[str] = set()
 
         self._emit_event(
             job,
@@ -1141,75 +1876,100 @@ class SearchCoordinator:
             },
         )
 
-        # Fast stage: bounded by first_result_timeout_seconds.
-        fast_deadline = start_time + self._cfg.first_result_timeout_seconds
-        fast_items, fast_errors, fast_remaining = await self._run_stage(
-            job,
-            fast_sources,
-            stage_name="fast",
-            timeout=self._cfg.fast_source_timeout_seconds,
-            deadline=min(fast_deadline, start_time + self._cfg.overall_timeout_seconds),
-            browser=False,
-        )
-        all_items.extend(fast_items)
-        errors.extend(fast_errors)
-        last_persist = await self._maybe_persist(job, all_items, errors, start_time, last_persist)
-        if job.overall_timeout or job.cancel_requested:
+        try:
+            # Fast stage: bounded by first_result_timeout_seconds.
+            fast_deadline = start_time + self._cfg.first_result_timeout_seconds
+            fast_items, fast_errors, fast_remaining = await self._run_stage(
+                job,
+                fast_sources,
+                stage_name="fast",
+                timeout=self._cfg.fast_source_timeout_seconds,
+                deadline=min(
+                    fast_deadline,
+                    start_time + self._cfg.overall_timeout_seconds,
+                ),
+                browser=False,
+                in_flight=in_flight,
+                completed_source_ids=completed_source_ids,
+            )
+            all_items.extend(fast_items)
+            errors.extend(fast_errors)
+            last_persist = await self._maybe_persist(
+                job, all_items, errors, start_time, last_persist
+            )
+            if job.overall_timeout or job.cancel_requested:
+                await self._finalize_job(job, all_items, errors, start_time)
+                return
+
+            # Normal stage: non-browser sources plus fast sources that were never
+            # started before the fast boundary.
+            normal_sources = normal_sources + [
+                source
+                for source in fast_remaining
+                if str(source.get("sourceId", "")) not in completed_source_ids
+                and str(source.get("sourceId", "")) not in in_flight
+            ]
+            self._emit_event(
+                job,
+                {
+                    "type": "stage_start",
+                    "stage": "normal",
+                    "sourceCount": len(normal_sources),
+                },
+            )
+            overall_deadline = start_time + self._cfg.overall_timeout_seconds
+            normal_items, normal_errors, normal_remaining = await self._run_stage(
+                job,
+                normal_sources,
+                stage_name="normal",
+                timeout=self._cfg.source_timeout_seconds,
+                deadline=overall_deadline,
+                browser=False,
+                in_flight=in_flight,
+                completed_source_ids=completed_source_ids,
+            )
+            all_items.extend(normal_items)
+            errors.extend(normal_errors)
+            last_persist = await self._maybe_persist(
+                job, all_items, errors, start_time, last_persist
+            )
+            if job.overall_timeout or job.cancel_requested:
+                await self._finalize_job(job, all_items, errors, start_time)
+                return
+
+            # Browser / search-provider stage, plus any normal sources that were
+            # never started before the normal boundary.
+            browser_sources = browser_sources + [
+                source
+                for source in normal_remaining
+                if str(source.get("sourceId", "")) not in completed_source_ids
+                and str(source.get("sourceId", "")) not in in_flight
+            ]
+            self._emit_event(
+                job,
+                {
+                    "type": "stage_start",
+                    "stage": "browser",
+                    "sourceCount": len(browser_sources),
+                },
+            )
+            browser_items, browser_errors, _browser_remaining = await self._run_stage(
+                job,
+                browser_sources,
+                stage_name="browser",
+                timeout=self._cfg.browser_search_timeout_seconds,
+                deadline=overall_deadline,
+                browser=True,
+                in_flight=in_flight,
+                completed_source_ids=completed_source_ids,
+                is_final_stage=True,
+            )
+            all_items.extend(browser_items)
+            errors.extend(browser_errors)
+
             await self._finalize_job(job, all_items, errors, start_time)
-            return
-
-        # Normal stage: non-browser sources plus any fast sources that did not
-        # finish within the fast stage deadline.
-        normal_sources = normal_sources + fast_remaining
-        self._emit_event(
-            job,
-            {
-                "type": "stage_start",
-                "stage": "normal",
-                "sourceCount": len(normal_sources),
-            },
-        )
-        overall_deadline = start_time + self._cfg.overall_timeout_seconds
-        normal_items, normal_errors, normal_remaining = await self._run_stage(
-            job,
-            normal_sources,
-            stage_name="normal",
-            timeout=self._cfg.source_timeout_seconds,
-            deadline=overall_deadline,
-            browser=False,
-        )
-        all_items.extend(normal_items)
-        errors.extend(normal_errors)
-        last_persist = await self._maybe_persist(
-            job, all_items, errors, start_time, last_persist
-        )
-        if job.overall_timeout or job.cancel_requested:
-            await self._finalize_job(job, all_items, errors, start_time)
-            return
-
-        # Browser / search-provider stage, plus any normal sources that did not
-        # finish in time.
-        browser_sources = browser_sources + normal_remaining
-        self._emit_event(
-            job,
-            {
-                "type": "stage_start",
-                "stage": "browser",
-                "sourceCount": len(browser_sources),
-            },
-        )
-        browser_items, browser_errors, _browser_remaining = await self._run_stage(
-            job,
-            browser_sources,
-            stage_name="browser",
-            timeout=self._cfg.browser_search_timeout_seconds,
-            deadline=overall_deadline,
-            browser=True,
-        )
-        all_items.extend(browser_items)
-        errors.extend(browser_errors)
-
-        await self._finalize_job(job, all_items, errors, start_time)
+        finally:
+            await self._cancel_in_flight(in_flight)
 
     def _stage_boundary_event_type(
         self, job: SearchJob, deadline: float, stage_name: str
@@ -1247,6 +2007,26 @@ class SearchCoordinator:
             },
         )
 
+    def _settle_stage_deadline(
+        self,
+        job: SearchJob,
+        stage_name: str,
+        deadline: float,
+        *,
+        is_final_stage: bool,
+    ) -> bool:
+        """Emit the boundary event and report whether pending work must stop.
+
+        Returns True when the caller must cancel whatever is still running. A
+        non-final stage keeps its running tasks for the next stage; the overall
+        deadline, a final stage, and a cancel request all stop the job.
+        """
+        event_type, _reason = self._stage_boundary_event_type(
+            job, deadline, stage_name
+        )
+        self._emit_stage_boundary_event(job, stage_name, deadline)
+        return event_type == "overall_timeout" or is_final_stage
+
     async def _run_stage(
         self,
         job: SearchJob,
@@ -1255,26 +2035,67 @@ class SearchCoordinator:
         timeout: float,
         deadline: float,
         browser: bool,
+        *,
+        in_flight: dict[str, tuple[asyncio.Task, dict]] | None = None,
+        completed_source_ids: set[str] | None = None,
+        is_final_stage: bool = False,
     ) -> tuple[list[dict], list[dict], list[dict]]:
         """Run one stage.  Returns (items, errors, remaining_sources).
 
-        If the stage hits its own deadline (not the overall job deadline), the
-        unprocessed sources are returned so the caller can feed them into the
-        next stage.  Only the overall job deadline is allowed to stop the whole
-        search.
+        Sources that were already running when a stage boundary landed stay in
+        ``in_flight``: the next stage observes the same task instead of
+        cancelling and restarting it, so every source is requested exactly once.
+        Only the overall deadline, the final stage or a cancel request stops
+        running work.
         """
         items: list[dict] = []
         errors: list[dict] = []
-        if not sources or job.cancel_requested:
+        in_flight = in_flight if in_flight is not None else {}
+        completed = (
+            completed_source_ids if completed_source_ids is not None else set()
+        )
+
+        if job.cancel_requested:
             return items, errors, []
 
-        if time.perf_counter() >= deadline:
+        # Harvest anything that finished between stages before starting new
+        # work, so a carried task can never be left unobserved.
+        for source_id, (task, src_info) in list(in_flight.items()):
+            if not task.done():
+                continue
+            in_flight.pop(source_id, None)
+            if source_id:
+                completed.add(source_id)
+            self._harvest_task(job, task, src_info, items, errors)
+
+        carried = {
+            source_id: (task, src_info)
+            for source_id, (task, src_info) in in_flight.items()
+            if not task.done()
+        }
+
+        if not sources and not carried:
+            if time.perf_counter() >= deadline:
+                self._emit_stage_boundary_event(job, stage_name, deadline)
+            return items, errors, []
+
+        if time.perf_counter() >= deadline and not carried:
             self._emit_stage_boundary_event(job, stage_name, deadline)
             return items, errors, list(sources)
 
-        remaining = list(sources)
+        remaining = [
+            source
+            for source in sources
+            if str(source.get("sourceId", "")) not in completed
+            and str(source.get("sourceId", "")) not in in_flight
+        ]
         pending: set[asyncio.Task] = set()
         task_to_source: dict[asyncio.Task, dict] = {}
+        task_source_id: dict[asyncio.Task, str] = {}
+        for source_id, (task, src_info) in carried.items():
+            pending.add(task)
+            task_to_source[task] = src_info
+            task_source_id[task] = source_id
 
         async def run_one(src_info: dict) -> dict:
             plugin = self._plugin_for(src_info.get("sourceId", ""))
@@ -1283,20 +2104,33 @@ class SearchCoordinator:
                 async with site_sem:
                     if browser:
                         async with self._browser_sem:
-                            return await self._search_one(src_info, job.keyword, job.page, timeout)
-                    return await self._search_one(src_info, job.keyword, job.page, timeout)
+                            return await self._search_one(
+                                src_info, job.keyword, job.page, timeout
+                            )
+                    return await self._search_one(
+                        src_info, job.keyword, job.page, timeout
+                    )
 
         def start_next() -> None:
             while remaining and len(pending) < self._cfg.global_source_concurrency:
                 src_info = remaining.pop(0)
+                source_id = str(src_info.get("sourceId", ""))
+                if source_id and (
+                    source_id in completed or source_id in in_flight
+                ):
+                    continue
                 task = asyncio.create_task(run_one(src_info))
                 pending.add(task)
                 task_to_source[task] = src_info
+                task_source_id[task] = source_id
+                if source_id:
+                    in_flight[source_id] = (task, src_info)
 
         start_next()
         while pending:
             if job.cancel_requested:
                 for task in pending:
+                    in_flight.pop(task_source_id.get(task, ""), None)
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
                 pending = set()
@@ -1304,12 +2138,20 @@ class SearchCoordinator:
 
             now = time.perf_counter()
             if now >= deadline:
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                remaining.extend(task_to_source.pop(task, {}) for task in pending)
-                pending = set()
-                self._emit_stage_boundary_event(job, stage_name, deadline)
+                stop = self._settle_stage_deadline(
+                    job,
+                    stage_name,
+                    deadline,
+                    is_final_stage=is_final_stage,
+                )
+                if stop:
+                    for task in pending:
+                        in_flight.pop(task_source_id.get(task, ""), None)
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    pending = set()
+                # Otherwise the running tasks stay in ``in_flight`` and the next
+                # stage keeps observing the same requests.
                 break
 
             remaining_timeout = deadline - now
@@ -1319,23 +2161,32 @@ class SearchCoordinator:
                 timeout=max(0.0, remaining_timeout),
             )
             if not done:
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                remaining.extend(task_to_source.pop(task, {}) for task in pending)
-                pending = set()
-                self._emit_stage_boundary_event(job, stage_name, deadline)
+                stop = self._settle_stage_deadline(
+                    job,
+                    stage_name,
+                    deadline,
+                    is_final_stage=is_final_stage,
+                )
+                if stop:
+                    for task in pending:
+                        in_flight.pop(task_source_id.get(task, ""), None)
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    pending = set()
                 break
 
             for task in done:
-                task_to_source.pop(task, None)
-                result = task.result()
-                self._process_source_result(job, result, items, errors)
+                src_info = task_to_source.pop(task, {})
+                source_id = task_source_id.pop(task, "") or str(
+                    src_info.get("sourceId", "")
+                )
+                in_flight.pop(source_id, None)
+                if source_id:
+                    completed.add(source_id)
+                self._harvest_task(job, task, src_info, items, errors)
             start_next()
 
-        # Completed or cancelled: any unstarted sources are returned so later
-        # stages can still attempt them unless the overall deadline has already
-        # been reached (caller checks job.overall_timeout).
+        # Unstarted sources are returned so later stages can still attempt them.
         return items, errors, remaining
 
     async def _search_one(
@@ -1681,7 +2532,14 @@ class SearchCoordinator:
         )
         self._persist_job(job)
         self._persist_source_results(job, source_items)
-        self._persist_book_cache("mixed", source_items)
+        # Cached fallbacks are reads, not fresh site observations: they must not
+        # refresh ``last_seen_at`` / ``expires_at`` of the shared book cache.
+        fresh_items = [
+            item
+            for item in source_items
+            if isinstance(item, dict) and item.get("freshness") != "cached"
+        ]
+        self._persist_book_cache("mixed", fresh_items)
 
         # Finalize the in-memory session.
         session = self._sessions.get(job.job_id)
@@ -1692,16 +2550,13 @@ class SearchCoordinator:
             session.error_count = job.error_count
             session.timeout_count = job.timeout_count
 
-        self._jobs_by_key.pop(
-            (
-                self._normalize_keyword(job.keyword),
-                job.page,
-                job.source_scope or self._scope_key(
-                    [s.get("sourceId") for s in job.sources if s.get("sourceId")]
-                ),
-            ),
-            None,
-        )
+        key = self._job_key_for_job(job)
+        # Only remove the key while it still points at this job: a newer job for
+        # the same keyword may have claimed it in the meantime.
+        if self._jobs_by_key.get(key) is job:
+            self._jobs_by_key.pop(key, None)
+        self._touch_session(job.job_id)
+        self.evict_terminal_sessions()
 
     # ------------------------------------------------------------------
     # Events

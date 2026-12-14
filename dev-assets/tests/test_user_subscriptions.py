@@ -994,3 +994,112 @@ def test_subscription_search_creation_discards_memory_job_when_persistence_fails
     with pytest.raises(sqlite3.OperationalError, match="disk unavailable"):
         service.create_job("写入失败", owner_user_id=user["userId"])
     assert service._jobs == {}
+
+
+def _insert_search_book(
+    db_path: Path,
+    book_id: str,
+    *,
+    name: str,
+    canonical_name: str = "",
+    author: str = "作者",
+    visibility: str = "visible",
+    visible_chapters: int = 1,
+    updated_at: str = "2026-01-01 00:00:00",
+) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO aggregate_book_tasks (
+                aggregate_book_id, canonical_name, canonical_author, name, author,
+                status, search_visibility_status, total_chapters, processed_chapters,
+                visible_processed_chapters, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'active', ?, 10, ?, ?, ?)
+            """,
+            (
+                book_id,
+                canonical_name or name,
+                author,
+                name,
+                author,
+                visibility,
+                visible_chapters,
+                visible_chapters,
+                updated_at,
+            ),
+        )
+        conn.commit()
+
+
+def test_list_visible_books_for_search_filters_orders_and_reads_no_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "app.db"
+    initialize_database(db)
+    user = UserAuthService(db).create_user("reader-search", "password-search")
+    _insert_search_book(
+        db,
+        "book-active",
+        name="目标书 第一部",
+        canonical_name="目标书 第一部",
+        updated_at="2026-01-01 00:00:00",
+    )
+    _insert_search_book(
+        db,
+        "book-archived",
+        name="目标书 外传",
+        canonical_name="目标书 外传",
+        updated_at="2026-01-05 00:00:00",
+    )
+    _insert_search_book(
+        db,
+        "book-exact",
+        name="目标书",
+        canonical_name="目标书",
+        updated_at="2026-01-03 00:00:00",
+    )
+    _insert_search_book(db, "book-hidden", name="目标书 隐藏", visibility="hidden")
+    _insert_search_book(
+        db,
+        "book-empty",
+        name="目标书 空",
+        visible_chapters=0,
+    )
+    _insert_search_book(db, "book-other", name="无关作品", canonical_name="无关作品")
+
+    subscriptions = UserSubscriptionsService(db)
+    subscriptions.ensure(user["userId"], "book-active")
+    subscriptions.ensure(user["userId"], "book-archived")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE user_book_subscriptions SET status = 'archived' WHERE aggregate_book_id = ?",
+            ("book-archived",),
+        )
+        conn.commit()
+
+    # A per-book catalog read would defeat the single-statement guarantee.
+    def _explode(*args, **kwargs):
+        raise AssertionError("list_visible_books_for_search must not read chapter files")
+
+    monkeypatch.setattr(LibraryBooksService, "get_book", _explode)
+    monkeypatch.setattr(LibraryBooksService, "_shared_chapter_catalog", _explode)
+
+    items = subscriptions.list_visible_books_for_search(user["userId"], keyword="目标书")
+
+    assert [item["aggregateBookId"] for item in items] == [
+        "book-active",
+        "book-exact",
+        "book-archived",
+    ]
+    assert items[0]["subscriptionStatus"] == "active"
+    assert items[2]["subscriptionStatus"] == "archived"
+    assert items[1].get("subscription") is None
+    assert items[0]["visibleProcessedChapters"] == 1
+    assert all(item["searchVisibilityStatus"] == "visible" for item in items)
+
+    limited = subscriptions.list_visible_books_for_search(
+        user["userId"], keyword="目标书", limit=1
+    )
+    assert [item["aggregateBookId"] for item in limited] == ["book-active"]
+
+    assert subscriptions.list_visible_books_for_search(user["userId"], keyword="不存在") == []

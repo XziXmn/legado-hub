@@ -988,3 +988,313 @@ def test_library_integrity_scan_ignores_pending_files_and_detects_missing_runtim
     assert issue_map["chapter_files_missing"]["samples"] == [1]
     assert issue_map["source_snapshot_files_missing"]["samples"] == ["src-a:1"]
     assert 2 not in issue_map["chapter_files_missing"]["samples"]
+
+
+def test_update_chapter_index_entry_reads_no_other_chapter_files_for_1740_chapters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    storage = SharedBookStorage(root=tmp_path / "library")
+    book_dir = storage.shared_book_dir(book_name="大书", author="作者乙")
+    chapters_dir = book_dir / "chapters"
+    chapters_dir.mkdir(parents=True)
+    entries = [
+        {
+            "index": index,
+            "title": f"第{index}章",
+            "file": f"chapters/{index:04d}-第{index}章.md",
+            "status": "readable",
+            "previewOnly": False,
+            "contentLength": 10,
+            "publishVersion": 1,
+            "finalContentHash": "abc",
+        }
+        for index in range(1, 1741)
+    ]
+    chapter_index_path = book_dir / "chapter_index.json"
+    metadata_path = book_dir / "metadata.json"
+    storage.atomic_write_json(
+        chapter_index_path, {"schemaVersion": 2, "chapters": entries}
+    )
+    storage.atomic_write_json(
+        metadata_path,
+        {"candidateId": "book-1", "name": "大书", "author": "作者乙"},
+    )
+
+    read_markdown: list[Path] = []
+    original_read_text = Path.read_text
+
+    def counting_read_text(self, *args, **kwargs):
+        if self.suffix == ".md":
+            read_markdown.append(self)
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    metadata = storage.update_chapter_index_entry(
+        chapter_index_path=chapter_index_path,
+        metadata_path=metadata_path,
+        metadata_payload={"candidateId": "book-1", "name": "大书", "author": "作者乙"},
+        entry={
+            "index": 1740,
+            "title": "第1740章",
+            "file": "chapters/1740-第1740章.md",
+            "status": "readable",
+            "previewOnly": False,
+            "contentLength": 99,
+        },
+        chapter_trace={"chapterStatus": "readable", "previewOnly": False},
+    )
+
+    assert read_markdown == []
+    assert metadata["bookState"]["readableChapterCount"] == 1740
+    assert metadata["bookState"]["previewChapterCount"] == 0
+
+
+def test_update_chapter_index_entry_migrates_legacy_entries_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    storage = SharedBookStorage(root=tmp_path / "library")
+    book_dir = storage.shared_book_dir(book_name="旧格式书", author="作者丁")
+    chapters_dir = book_dir / "chapters"
+    chapters_dir.mkdir(parents=True)
+    for index in (1, 2):
+        storage.write_chapter_file(
+            path=chapters_dir / f"{index:04d}-第{index}章.md",
+            title=f"第{index}章",
+            body=f"正文{index}",
+            trace_payload={"chapterStatus": "readable", "previewOnly": False},
+        )
+    chapter_index_path = book_dir / "chapter_index.json"
+    metadata_path = book_dir / "metadata.json"
+    storage.atomic_write_json(
+        chapter_index_path,
+        {
+            "schemaVersion": 2,
+            "chapters": [
+                {"index": 1, "title": "第1章", "file": "chapters/0001-第1章.md", "status": "readable"},
+                {"index": 2, "title": "第2章", "file": "chapters/0002-第2章.md", "status": "readable"},
+            ],
+        },
+    )
+    storage.atomic_write_json(metadata_path, {"candidateId": "book-2"})
+
+    read_markdown: list[Path] = []
+    original_read_text = Path.read_text
+
+    def counting_read_text(self, *args, **kwargs):
+        if self.suffix == ".md":
+            read_markdown.append(self)
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    first = storage.update_chapter_index_entry(
+        chapter_index_path=chapter_index_path,
+        metadata_path=metadata_path,
+        metadata_payload={"candidateId": "book-2"},
+        entry={
+            "index": 2,
+            "title": "第2章",
+            "file": "chapters/0002-第2章.md",
+            "status": "readable",
+            "previewOnly": False,
+        },
+        chapter_trace={"chapterStatus": "readable", "previewOnly": False},
+    )
+    assert len(read_markdown) == 1
+    assert first["bookState"]["readableChapterCount"] == 2
+
+    second = storage.update_chapter_index_entry(
+        chapter_index_path=chapter_index_path,
+        metadata_path=metadata_path,
+        metadata_payload={"candidateId": "book-2"},
+        entry={
+            "index": 2,
+            "title": "第2章",
+            "file": "chapters/0002-第2章.md",
+            "status": "readable",
+            "previewOnly": False,
+        },
+        chapter_trace={"chapterStatus": "readable", "previewOnly": False},
+    )
+    assert len(read_markdown) == 1
+    assert second["bookState"]["readableChapterCount"] == 2
+
+
+class _FakeTocCache:
+    def __init__(self):
+        self.toc = {}
+        self.book = {}
+        self.toc_writes = 0
+
+    def get_toc(self, book_id):
+        return self.toc.get(book_id)
+
+    def set_toc(self, book_id, response):
+        self.toc_writes += 1
+        self.toc[book_id] = response
+
+    def get_book(self, book_id):
+        return self.book.get(book_id)
+
+    def set_book(self, book_id, source_id, book_url, response):
+        self.book[book_id] = response
+
+
+def _bare_book_catalog(cache):
+    from app.services.book_catalog import BookCatalog
+
+    catalog = BookCatalog.__new__(BookCatalog)
+    catalog.repo = None
+    catalog.cache = cache
+    catalog.scheduler = object()
+    return catalog
+
+
+@pytest.mark.asyncio
+async def test_book_catalog_toc_single_flight_shares_upstream_across_instances(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+
+    from app.services.book_catalog import BookCatalog
+    from app.source_plugins.id_codec import encode_book_id
+
+    book_id = encode_book_id(
+        "fixture_thirdparty", "https://example.test/book/single-flight"
+    )
+    calls = {"n": 0}
+
+    async def fake_run_toc(self, target_book_id, toc_book_id):
+        calls["n"] += 1
+        await asyncio.sleep(0.05)
+        return {
+            "implemented": True,
+            "chapters": [{"chapterId": "c1"}],
+            "debug": {},
+        }
+
+    monkeypatch.setattr(BookCatalog, "_run_toc", fake_run_toc)
+
+    async def run_one():
+        return await _bare_book_catalog(_FakeTocCache()).toc(book_id)
+
+    results = await asyncio.gather(*(run_one() for _ in range(5)))
+
+    assert calls["n"] == 1
+    assert len(results) == 5
+    assert all(result["chapters"][0]["chapterId"] == "c1" for result in results)
+
+
+@pytest.mark.asyncio
+async def test_book_catalog_toc_single_flight_waiter_cancel_keeps_peers_running(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+
+    from app.services.book_catalog import BookCatalog
+    from app.source_plugins.id_codec import encode_book_id
+
+    book_id = encode_book_id(
+        "fixture_thirdparty", "https://example.test/book/cancel-one"
+    )
+    calls = {"n": 0}
+    started = asyncio.Event()
+
+    async def fake_run_toc(self, target_book_id, toc_book_id):
+        calls["n"] += 1
+        started.set()
+        await asyncio.sleep(0.1)
+        return {
+            "implemented": True,
+            "chapters": [{"chapterId": "c1"}],
+            "debug": {},
+        }
+
+    monkeypatch.setattr(BookCatalog, "_run_toc", fake_run_toc)
+
+    async def run_one():
+        return await _bare_book_catalog(_FakeTocCache()).toc(book_id)
+
+    tasks = [asyncio.create_task(run_one()) for _ in range(5)]
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.sleep(0)
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+
+    results = await asyncio.gather(*tasks[1:])
+
+    assert calls["n"] == 1
+    assert len(results) == 4
+    assert all(result["chapters"][0]["chapterId"] == "c1" for result in results)
+
+
+@pytest.mark.asyncio
+async def test_book_catalog_toc_with_detail_skips_book_detail_call(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.services import catalog as catalog_module
+    from app.services.book_catalog import BookCatalog
+    from app.source_plugins.id_codec import encode_book_id
+
+    book_id = encode_book_id(
+        "fixture_thirdparty", "https://example.test/book/with-detail"
+    )
+    detail_calls = {"n": 0}
+    toc_ids: list[str] = []
+
+    async def fake_book_detail(self, target_book_id):
+        detail_calls["n"] += 1
+        return {"data": {"rawTocUrl": "https://example.test/toc/with-detail"}}
+
+    async def fake_toc(self, target_book_id):
+        toc_ids.append(target_book_id)
+        return {
+            "implemented": True,
+            "bookId": target_book_id,
+            "chapters": [{"chapterId": "c1"}],
+            "debug": {},
+        }
+
+    monkeypatch.setattr(catalog_module.Catalog, "book_detail", fake_book_detail)
+    monkeypatch.setattr(catalog_module.Catalog, "toc", fake_toc)
+    monkeypatch.setattr(catalog_module, "get_plugin_scheduler", lambda **_: object())
+
+    catalog = _bare_book_catalog(_FakeTocCache())
+    result = await catalog.toc(
+        book_id, detail={"data": {"rawTocUrl": "https://example.test/toc/with-detail"}}
+    )
+
+    assert detail_calls["n"] == 0
+    assert result["chapters"][0]["chapterId"] == "c1"
+    assert toc_ids and toc_ids[0] != book_id
+
+
+@pytest.mark.asyncio
+async def test_catalog_toc_does_not_cache_empty_or_error_response(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.services import catalog as catalog_module
+    from app.source_plugins.id_codec import encode_book_id
+
+    book_id = encode_book_id(
+        "fixture_thirdparty", "https://example.test/book/empty-toc"
+    )
+
+    class Scheduler:
+        def __init__(self):
+            self.calls = 0
+
+        async def toc(self, source_id, toc_url):
+            self.calls += 1
+            return {"implemented": True, "chapters": [], "debug": {}}
+
+    scheduler = Scheduler()
+    cache = _FakeTocCache()
+    monkeypatch.setattr(catalog_module, "get_plugin_scheduler", lambda **_: scheduler)
+    catalog = catalog_module.Catalog(cache=cache)
+
+    await catalog.toc(book_id)
+    await catalog.toc(book_id)
+
+    assert scheduler.calls == 2
+    assert cache.toc_writes == 0

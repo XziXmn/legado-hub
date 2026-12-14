@@ -9,6 +9,11 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.storage.db import initialize_database
 from app.services.search_jobs import SearchJobService
+from app.services.search_coordinator import (
+    SearchCoordinator,
+    SearchJob,
+    SearchSession,
+)
 from app.source_plugins.errors import BrowserRequired
 from app.source_plugins.models import LoadedPlugin, PluginMetadata
 from app.source_plugins.scheduler import PluginScheduler
@@ -1156,3 +1161,669 @@ async def test_scheduler_rate_limiter_rechecks_after_early_wakeup(monkeypatch):
 
     assert len(sleeps) == 2
     assert starts[1] - starts[0] >= 0.02
+
+
+# ── phase 1 (0.4.8): reuse keys, cache TTL and isolation ─────────────────────
+
+
+class _FakeSchedulerForReuse:
+    def __init__(self, plugins):
+        self._plugins = {plugin.metadata.id: plugin for plugin in plugins}
+
+    def _enabled_plugins(self):
+        return list(self._plugins.values())
+
+    def _search_priority_plugins(self, plugins):
+        return list(plugins)
+
+
+def _fake_plugin(source_id: str, *, official: bool = False):
+    metadata = SimpleNamespace(
+        id=source_id,
+        name=source_id,
+        priority=50,
+        is_official_source=lambda: official,
+    )
+    return SimpleNamespace(
+        metadata=metadata,
+        capabilities=["search"],
+        source=SimpleNamespace(),
+    )
+
+
+def _reuse_coordinator(plugin_ids):
+    from app.services.search_coordinator import SearchCoordinator
+
+    coordinator = SearchCoordinator()
+    coordinator.scheduler = _FakeSchedulerForReuse(
+        [_fake_plugin(source_id) for source_id in plugin_ids]
+    )
+    return coordinator
+
+
+def test_reuse_key_separates_limit_one_and_limit_four(tmp_path):
+    coordinator = _reuse_coordinator([f"fixture_{index}" for index in range(4)])
+
+    one = coordinator.submit("同一查询词", page=1, limit=1)
+    four = coordinator.submit("同一查询词", page=1, limit=4)
+
+    assert one.job_id != four.job_id
+    assert len(one.sources) == 1
+    assert len(four.sources) == 4
+    assert coordinator.submit("同一查询词", page=1, limit=1).job_id == one.job_id
+
+    reverse = _reuse_coordinator([f"fixture_{index}" for index in range(4)])
+    wide = reverse.submit("同一查询词", page=1, limit=4)
+    narrow = reverse.submit("同一查询词", page=1, limit=1)
+    assert wide.job_id != narrow.job_id
+    assert [source["sourceId"] for source in narrow.sources] == ["fixture_0"]
+
+
+def test_isolation_scope_keeps_reading_jobs_apart(tmp_path):
+    coordinator = _reuse_coordinator(["fixture_one"])
+
+    first = coordinator.submit("同一查询词", page=1, isolation_scope="user:1:lan")
+    second = coordinator.submit("同一查询词", page=1, isolation_scope="user:2:lan")
+    repeat = coordinator.submit("同一查询词", page=1, isolation_scope="user:1:lan")
+
+    assert first.job_id != second.job_id
+    assert repeat.job_id == first.job_id
+    assert coordinator._sessions[second.job_id].isolation_scope == "user:2:lan"
+
+
+@pytest.mark.asyncio
+async def test_cached_fallback_does_not_extend_book_cache_ttl(tmp_path):
+    import time as _time
+
+    coordinator = _reuse_coordinator(["fixture_cached"])
+    cached_item = {
+        "sourceId": "fixture_cached",
+        "sourceName": "缓存源",
+        "name": "缓存回退书",
+        "author": "作者",
+        "bookUrl": "https://example.com/book/cached",
+        "rawBookUrl": "https://example.com/book/cached",
+        "score": 180,
+        "freshness": "cached",
+    }
+    coordinator._persist_book_cache("mixed", [{**cached_item, "freshness": "live"}])
+    db_path = tmp_path / "test.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """UPDATE book_search_cache
+               SET last_seen_at = '2026-01-01 00:00:00',
+                   expires_at = '2030-01-01 00:00:00'"""
+        )
+        conn.commit()
+        before = conn.execute(
+            "SELECT last_seen_at, expires_at FROM book_search_cache"
+        ).fetchone()
+
+    job = coordinator._create_job(
+        "缓存回退书",
+        1,
+        None,
+        None,
+        "source",
+        isolation_scope="user:1:lan",
+    )
+    coordinator._jobs[job.job_id] = job
+    coordinator._sessions[job.job_id] = SimpleNamespace(
+        status="running",
+        completed_sources=0,
+        success_count=0,
+        error_count=0,
+        timeout_count=0,
+    )
+    await coordinator._finalize_job(job, [cached_item], [], _time.perf_counter())
+
+    with sqlite3.connect(db_path) as conn:
+        after = conn.execute(
+            "SELECT last_seen_at, expires_at FROM book_search_cache"
+        ).fetchone()
+    assert after == before
+
+
+@pytest.mark.asyncio
+async def test_finalizing_old_job_keeps_newer_reuse_key(tmp_path):
+    import time as _time
+
+    coordinator = _reuse_coordinator(["fixture_one"])
+    old = coordinator.submit("同一查询词", page=1)
+    key = coordinator._job_key_for_job(old)
+    newer = coordinator._create_job("同一查询词", 1, None, None, "source")
+    coordinator._jobs[newer.job_id] = newer
+    coordinator._jobs_by_key[key] = newer
+
+    await coordinator._finalize_job(old, [], [], _time.perf_counter())
+
+    assert coordinator._jobs_by_key.get(key) is newer
+
+
+def test_reading_author_match_does_not_relax_background_score_filter(monkeypatch):
+    from app.services.search_coordinator import SearchCoordinator, SearchSession
+    from app.source_plugins.id_codec import encode_book_id
+
+    def _item(source_id: str, slug: str, name: str, author: str, score: int) -> dict:
+        return {
+            "sourceId": source_id,
+            "sourceName": source_id,
+            "name": name,
+            "author": author,
+            "score": score,
+            "bookId": encode_book_id(source_id, f"https://example.com/book/{slug}"),
+            "bookUrl": f"https://example.com/book/{slug}",
+        }
+
+    exact_low = _item("fixture_a", "exact-low", "诡秘之主", "爱潜水的乌贼", 40)
+    exact_author = _item("fixture_a", "exact-author", "另一部作品", "诡秘之主", 120)
+    unrelated_high = _item("fixture_a", "unrelated-high", "毫不相关", "某作者", 250)
+    tier4_items = [
+        _item(
+            "fixture_a",
+            f"tier4-{index}",
+            f"无关书名{index}",
+            f"诡秘之主作者{index}",
+            150,
+        )
+        for index in range(8)
+    ]
+
+    coordinator = SearchCoordinator()
+    monkeypatch.setattr(coordinator, "_score_filter_threshold", lambda: 100)
+    monkeypatch.setattr(coordinator, "_plugin_for", lambda _source_id: None)
+
+    session = SearchSession(
+        job_id="background-isolation-job",
+        keyword="诡秘之主",
+        page=1,
+        status="completed",
+        created_at=0.0,
+        deadline_at=9_999_999_999.0,
+        live_items=[
+            dict(item)
+            for item in [exact_low, exact_author, unrelated_high, *tier4_items]
+        ],
+        cached_fallback_items=[],
+    )
+    coordinator._sessions[session.job_id] = session
+
+    background = coordinator._visible_source_items(
+        session, base_api="http://testserver", reading_author_match=False
+    )
+    background_names = [item["name"] for item in background]
+    # The console and subscription discovery keep the historical score filter
+    # and pure score ordering: the low-score exact title is still dropped.
+    assert "诡秘之主" not in background_names
+    assert background_names[0] == "毫不相关"
+    assert len(background) == 2 + 8
+
+    reading = coordinator._visible_source_items(
+        session, base_api="http://testserver", reading_author_match=True
+    )
+    reading_names = [item["name"] for item in reading]
+    # Reading admits the exact title first, then the exact author, then tier 4
+    # (capped at five) and finally the score-filtered unrelated row.
+    assert reading_names[:2] == ["诡秘之主", "另一部作品"]
+    assert reading_names[-1] == "毫不相关"
+    assert reading_names.count("毫不相关") == 1
+    assert sum(1 for name in reading_names if name.startswith("无关书名")) == 5
+    assert all(
+        not str(key).startswith("_") for item in reading for key in item
+    )
+
+    cached_session = SearchSession(
+        job_id="background-cache-job",
+        keyword="诡秘之主",
+        page=1,
+        status="completed",
+        created_at=0.0,
+        deadline_at=9_999_999_999.0,
+        live_items=[],
+        cached_fallback_items=[dict(exact_low)],
+    )
+    assert coordinator._visible_source_items(
+        cached_session, base_api="http://testserver", reading_author_match=False
+    ) == []
+
+    reading_cached = coordinator._visible_source_items(
+        cached_session, base_api="http://testserver", reading_author_match=True
+    )
+    assert [item["name"] for item in reading_cached] == ["诡秘之主"]
+    assert all(
+        not str(key).startswith("_")
+        for item in reading_cached
+        for key in item
+    )
+
+
+
+@pytest.mark.asyncio
+async def test_plugin_scheduler_priority_yields_slot_to_interactive_without_exceeding_limit():
+    """Interactive work takes the next free slot; background is never starved.
+
+    A background request already running is never cancelled by an arriving
+    interactive request, the effective concurrency never exceeds the declared
+    capacity, and after ``max_consecutive_interactive`` handoffs the releasing
+    slot goes to the queued background waiter.
+    """
+    from app.source_plugins.scheduler import _PrioritySemaphore
+
+    sem = _PrioritySemaphore(1, max_consecutive_interactive=4)
+    order: list[str] = []
+    active = 0
+    peak = 0
+
+    async def worker(
+        name: str,
+        priority: str,
+        *,
+        started: asyncio.Event,
+        finished: asyncio.Event,
+    ) -> None:
+        nonlocal active, peak
+        await sem.acquire(priority)
+        active += 1
+        peak = max(peak, active)
+        order.append(name)
+        started.set()
+        try:
+            await finished.wait()
+        finally:
+            active -= 1
+            sem.release()
+
+    # 1) A running background slot is never cancelled by an interactive waiter.
+    await sem.acquire("background")
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    interactive_task = asyncio.create_task(
+        worker("interactive-1", "interactive", started=started, finished=finished)
+    )
+    for _ in range(8):
+        await asyncio.sleep(0)
+    assert sem.stats()["active"] == 1
+    assert len(sem._interactive_waiters) == 1
+    assert not interactive_task.done()
+    assert order == []
+
+    sem.release()
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    assert order == ["interactive-1"]
+    finished.set()
+    await asyncio.wait_for(interactive_task, timeout=1.0)
+    assert peak == 1
+    assert sem.stats()["active"] == 0
+
+    # 2) interactive wins the released slot ahead of a queued background waiter.
+    order.clear()
+    await sem.acquire("background")
+    interactive_started = asyncio.Event()
+    interactive_finished = asyncio.Event()
+    interactive_task = asyncio.create_task(
+        worker(
+            "interactive-2",
+            "interactive",
+            started=interactive_started,
+            finished=interactive_finished,
+        )
+    )
+    for _ in range(4):
+        await asyncio.sleep(0)
+    background_started = asyncio.Event()
+    background_finished = asyncio.Event()
+    background_task = asyncio.create_task(
+        worker(
+            "background-1",
+            "background",
+            started=background_started,
+            finished=background_finished,
+        )
+    )
+    for _ in range(8):
+        await asyncio.sleep(0)
+    assert len(sem._interactive_waiters) == 1
+    assert len(sem._background_waiters) == 1
+
+    sem.release()
+    await asyncio.wait_for(interactive_started.wait(), timeout=1.0)
+    assert order == ["interactive-2"]
+    assert not background_task.done()
+
+    interactive_finished.set()
+    await asyncio.wait_for(background_started.wait(), timeout=1.0)
+    assert order == ["interactive-2", "background-1"]
+    background_finished.set()
+    await asyncio.gather(interactive_task, background_task)
+    assert peak == 1
+
+    # 3) After four consecutive interactive handoffs the background waiter wins,
+    #    so a busy reader cannot starve background aggregation.
+    order.clear()
+    await sem.acquire("background")
+    entries: list[dict] = []
+    for index in range(5):
+        entry_started = asyncio.Event()
+        entry_finished = asyncio.Event()
+        name = f"interactive-{index}"
+        entries.append(
+            {
+                "name": name,
+                "started": entry_started,
+                "finished": entry_finished,
+                "task": asyncio.create_task(
+                    worker(
+                        name,
+                        "interactive",
+                        started=entry_started,
+                        finished=entry_finished,
+                    )
+                ),
+            }
+        )
+    tail_started = asyncio.Event()
+    tail_finished = asyncio.Event()
+    tail_task = asyncio.create_task(
+        worker(
+            "background-2",
+            "background",
+            started=tail_started,
+            finished=tail_finished,
+        )
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert len(sem._interactive_waiters) == 5
+    assert len(sem._background_waiters) == 1
+
+    sem.release()
+    for entry in entries[:4]:
+        await asyncio.wait_for(entry["started"].wait(), timeout=1.0)
+        entry["finished"].set()
+        for _ in range(6):
+            await asyncio.sleep(0)
+
+    # Four interactive grants in a row: the fifth handoff must be the queued
+    # background waiter, and the fifth interactive is still parked.
+    await asyncio.wait_for(tail_started.wait(), timeout=1.0)
+    assert not entries[4]["started"].is_set()
+
+    tail_finished.set()
+    await asyncio.wait_for(entries[4]["started"].wait(), timeout=1.0)
+    entries[4]["finished"].set()
+    await asyncio.gather(tail_task, *[entry["task"] for entry in entries])
+
+    assert order == [
+        "interactive-0",
+        "interactive-1",
+        "interactive-2",
+        "interactive-3",
+        "background-2",
+        "interactive-4",
+    ]
+    assert peak == 1
+    assert sem.stats()["active"] == 0
+
+
+class _EmptyScheduler:
+    """Scheduler stub with no plugins, for pure persistence/retention checks."""
+
+    _plugins: dict = {}
+
+    def _enabled_plugins(self):
+        return []
+
+    def _search_priority_plugins(self, plugins):
+        return list(plugins)
+
+
+def _build_coordinator_for_session_retention(coordinator, *, now: float):
+    """Populate one coordinator with terminal jobs plus one running job."""
+
+    def make_job(index: int, *, status: str, touched_at: float):
+        job = SearchJob(
+            job_id=f"retention-job-{index}",
+            keyword="关键字",
+            page=1,
+            status=status,
+            created_at=now + index,
+            sources=[{"sourceId": "retention_source", "bookSourceName": "Retention"}],
+            completed_count=1,
+            success_count=1,
+            elapsed_ms=10,
+            source_scope="retention_source",
+            result={
+                "items": [
+                    {
+                        "sourceId": "retention_source",
+                        "sourceName": "Retention",
+                        "name": f"关键字 {index}",
+                        "author": "作者",
+                        "bookUrl": f"https://retention.example/book/{index}",
+                        "score": 100,
+                    }
+                ],
+                "candidateGroups": [],
+                "debug": {},
+            },
+        )
+        coordinator._jobs[job.job_id] = job
+        coordinator._sessions[job.job_id] = SearchSession(
+            job_id=job.job_id,
+            keyword=job.keyword,
+            page=1,
+            status=status,
+            created_at=now + index,
+            deadline_at=now + 600,
+            sources=list(job.sources),
+            source_scope="retention_source",
+        )
+        coordinator._persist_job(job)
+        coordinator._persist_source_results(job, job.result["items"])
+        coordinator._touch_session(job.job_id, now=touched_at)
+        return job
+
+    terminal_jobs = [
+        make_job(index, status="completed", touched_at=1000.0 + index)
+        for index in range(5)
+    ]
+    running_job = make_job(99, status="running", touched_at=900.0)
+    return terminal_jobs, running_job
+
+
+def test_search_coordinator_terminal_sessions_are_bounded_and_reconstruct_from_db(tmp_path):
+    """Terminal sessions are bounded in memory but stay readable from SQLite."""
+    db_path = tmp_path / "test.db"
+    coordinator = SearchCoordinator(
+        terminal_session_ttl_seconds=60.0,
+        terminal_session_max_count=3,
+        terminal_session_max_bytes=16 * 1024 * 1024,
+    )
+    coordinator.scheduler = _EmptyScheduler()
+    terminal_jobs, running_job = _build_coordinator_for_session_retention(
+        coordinator, now=1000.0
+    )
+
+    assert len(coordinator._jobs) == 6
+    assert len(coordinator._sessions) == 6
+
+    evicted = coordinator.evict_terminal_sessions(now=1005.0)
+
+    assert evicted == 2
+    retained = {job.job_id for job in terminal_jobs[2:]}
+    evicted_ids = {job.job_id for job in terminal_jobs[:2]}
+    assert retained <= set(coordinator._jobs)
+    assert retained <= set(coordinator._sessions)
+    for job_id in evicted_ids:
+        assert job_id not in coordinator._jobs
+        assert job_id not in coordinator._sessions
+    # A running job is never evicted, even when it is the oldest by recency.
+    assert running_job.job_id in coordinator._jobs
+    assert running_job.job_id in coordinator._sessions
+
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT job_id, status FROM search_jobs WHERE job_id IN (?, ?)",
+            tuple(sorted(evicted_ids)),
+        ).fetchall()
+        result_rows = conn.execute(
+            "SELECT COUNT(*) FROM search_results WHERE job_id IN (?, ?)",
+            tuple(sorted(evicted_ids)),
+        ).fetchone()[0]
+    assert sorted(rows) == [
+        (sorted(evicted_ids)[0], "completed"),
+        (sorted(evicted_ids)[1], "completed"),
+    ]
+    assert result_rows == 2
+
+    oldest_id = terminal_jobs[0].job_id
+    snapshot = coordinator.session_snapshot(oldest_id)
+    assert snapshot is not None
+    assert snapshot["status"] == "completed"
+    assert snapshot["liveSearchPending"] is False
+    assert snapshot["debug"]["reconstructedFromPersistence"] is True
+    assert [item["name"] for item in snapshot["items"]] == ["关键字 0"]
+
+    events = coordinator.get_events(oldest_id, after_index=0)
+    assert len(events) == 1
+    assert events[0]["type"] == "snapshot_fallback"
+    assert events[0]["status"] == "completed"
+    assert coordinator.get_events(oldest_id, after_index=1) == []
+
+    # TTL expiry drops terminal sessions that were not touched for too long.
+    ttl_coordinator = SearchCoordinator(
+        terminal_session_ttl_seconds=5.0,
+        terminal_session_max_count=100,
+        terminal_session_max_bytes=16 * 1024 * 1024,
+    )
+    ttl_coordinator.scheduler = _EmptyScheduler()
+    ttl_jobs, ttl_running = _build_coordinator_for_session_retention(
+        ttl_coordinator, now=1000.0
+    )
+    assert ttl_coordinator.evict_terminal_sessions(now=2000.0) == 5
+    assert all(job.job_id not in ttl_coordinator._sessions for job in ttl_jobs)
+    assert ttl_running.job_id in ttl_coordinator._sessions
+
+    # The byte budget evicts inactive terminal sessions down to the limit.
+    byte_coordinator = SearchCoordinator(
+        terminal_session_ttl_seconds=1_000_000.0,
+        terminal_session_max_count=100,
+        terminal_session_max_bytes=1,
+    )
+    byte_coordinator.scheduler = _EmptyScheduler()
+    byte_jobs, byte_running = _build_coordinator_for_session_retention(
+        byte_coordinator, now=1000.0
+    )
+    assert byte_coordinator.evict_terminal_sessions(now=1005.0) == 5
+    assert all(job.job_id not in byte_coordinator._jobs for job in byte_jobs)
+    assert byte_running.job_id in byte_coordinator._jobs
+
+
+@pytest.mark.asyncio
+async def test_run_stage_does_not_restart_in_flight_source_across_stage_boundary(monkeypatch):
+    """A source still running at a stage boundary is observed, not restarted."""
+    cfg = AppConfig.get()
+    search_cfg = cfg._data.setdefault("search", {})
+    monkeypatch.setitem(search_cfg, "firstResultTimeoutSeconds", 0.05)
+    monkeypatch.setitem(search_cfg, "fastSourceTimeoutSeconds", 5.0)
+    monkeypatch.setitem(search_cfg, "sourceTimeoutSeconds", 5.0)
+    monkeypatch.setitem(search_cfg, "overallTimeoutSeconds", 10.0)
+
+    calls = {"fast": 0, "slow": 0}
+
+    class FastSource:
+        async def search(self, ctx, keyword, page):
+            calls["fast"] += 1
+            await asyncio.sleep(0.01)
+            return [
+                {
+                    "name": keyword,
+                    "author": "作者甲",
+                    "bookUrl": "https://fast-boundary.example/book/1",
+                }
+            ]
+
+    class SlowSource:
+        async def search(self, ctx, keyword, page):
+            calls["slow"] += 1
+            await asyncio.sleep(0.3)
+            return [
+                {
+                    "name": f"{keyword} 慢源",
+                    "author": "作者乙",
+                    "bookUrl": "https://slow-boundary.example/book/1",
+                }
+            ]
+
+    class FakeContext:
+        class Fetcher:
+            async def close(self):
+                return None
+
+        _fetcher = Fetcher()
+
+    class FakeScheduler(FakeSchedulerBase):
+        def __init__(self):
+            self.plugins = [
+                _plugin_from_metadata(
+                    {
+                        "contractVersion": "1.0",
+                        "id": "fast_boundary_source",
+                        "name": "Fast Boundary",
+                        "version": "0.1.0",
+                        "type": "source",
+                        "domains": ["fast-boundary.example"],
+                        "baseUrls": ["https://fast-boundary.example"],
+                        "capabilities": ["search"],
+                        "auth": {"mode": "none"},
+                        "content": {"access": "free"},
+                        "tags": [],
+                    },
+                    FastSource(),
+                ),
+                _plugin_from_metadata(
+                    {
+                        "contractVersion": "1.0",
+                        "id": "slow_boundary_source",
+                        "name": "Slow Boundary",
+                        "version": "0.1.0",
+                        "type": "source",
+                        "domains": ["slow-boundary.example"],
+                        "baseUrls": ["https://slow-boundary.example"],
+                        "capabilities": ["search"],
+                        "auth": {"mode": "none"},
+                        "content": {"access": "free"},
+                        "tags": [],
+                    },
+                    SlowSource(),
+                ),
+            ]
+            self._plugins = {p.metadata.id: p for p in self.plugins}
+
+        def _enabled_plugins(self):
+            return self.plugins
+
+        def _make_ctx(self, source_id):
+            return FakeContext()
+
+        def search_timeout_for_plugin(self, plugin):
+            return 5.0
+
+    service = SearchJobService()
+    service._coordinator.scheduler = FakeScheduler()
+    job = service._coordinator._create_job(
+        "跨界慢源", page=1, source_ids=None, limit=None, search_mode="source"
+    )
+    service._coordinator._jobs[job.job_id] = job
+
+    await asyncio.wait_for(service.run_job(job.job_id), timeout=15)
+
+    assert calls == {"fast": 1, "slow": 1}
+    event_types = [event["type"] for event in job.events]
+    assert "stage_boundary" in event_types
+    boundary = next(event for event in job.events if event["type"] == "stage_boundary")
+    assert boundary["stage"] == "fast"
+    assert boundary["reason"] == "fast_boundary"
+    assert job.status == "completed"
+    result_names = [item.get("name", "") for item in (job.result or {}).get("items", [])]
+    assert any("慢源" in name for name in result_names)

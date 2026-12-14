@@ -79,6 +79,10 @@ class SearchConfig:
     source_soft_timeout_seconds: float = 6.0
     source_hard_timeout_seconds: float = 25.0
     aggregate_overall_timeout_seconds: float = 180.0
+    # Cross-book scheduling: how many distinct aggregate books may run at once.
+    # Production default stays serial (1); operators opt into 2 for a controlled
+    # A/B load comparison and the scheduler falls back to 1 on lock pressure.
+    aggregate_book_concurrency: int = 1
     # Official source
     official_source_in_normal_search: bool = False
     official_source_bonus: int = 50
@@ -103,6 +107,7 @@ class SearchConfig:
             source_soft_timeout_seconds=float(data.get("sourceSoftTimeoutSeconds", 6.0)),
             source_hard_timeout_seconds=float(data.get("sourceHardTimeoutSeconds", 25.0)),
             aggregate_overall_timeout_seconds=float(data.get("aggregateOverallTimeoutSeconds", 180.0)),
+            aggregate_book_concurrency=int(data.get("aggregateBookConcurrency", 1)),
             official_source_in_normal_search=bool(data.get("officialSourceInNormalSearch", False)),
             official_source_bonus=int(data.get("officialSourceBonus", 50)),
         )

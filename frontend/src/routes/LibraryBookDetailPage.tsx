@@ -7,9 +7,15 @@ import {
 import { api, apiErrorMessage, type ProvisioningSummary } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { executeLibraryBookMaintenanceAction } from "@/lib/library-actions"
+import {
+  createBookInvalidationCoalescer,
+  resolveBookPollInterval,
+  type BookInvalidationCoalescer,
+} from "@/lib/book-polling"
 import { LogStream, type LogRecord } from "@/components/shared/LogStream"
 import { PagedChapterReader } from "@/components/reading/PagedChapterReader"
 import { ManualCandidateDialog } from "@/components/ManualCandidateDialog"
+import { CrossPositionRecoveryDialog } from "@/components/CrossPositionRecoveryDialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -31,12 +37,36 @@ interface BookStateSummary {
 }
 interface SourceSnapshotProgressItem {
   sourceId: string; sourceName: string; status: string; totalChapters: number
-  matchedChapters: number; fetchedChapters: number; failedChapters: number; percent: number; updatedAt?: string
+  matchedChapters: number; fetchedChapters: number; failedChapters: number; percent: number | null; updatedAt?: string
 }
 interface SourceSnapshotProgress {
   status: string; sourceCount: number; completedSourceCount: number; runningSourceCount: number
   failedSourceCount: number; totalChapters: number; fetchedChapters: number; failedChapters: number
-  percent: number; sources: SourceSnapshotProgressItem[]
+  percent: number | null; sources: SourceSnapshotProgressItem[]
+}
+interface LibraryBookDiagnostics {
+  catalogDiscovered?: { positions: number; lastChapterTitle?: string; largestKnownPosition?: number; verifiedAt?: string; nextCheckAt?: string; totalChaptersAtSubscribe?: number }
+  sourceSync?: {
+    sourceCount: number; unknownTotalSourceCount: number
+    sources: Array<{
+      sourceId: string; sourceName?: string; sourceBookId?: string; enabled?: boolean; status: string
+      knownChapterCount: number; savedChapterCount: number; fullCandidateCount: number; partialCandidateCount: number
+      pendingChapterCount: number; percent: number | null; lastVerifiedAt?: string; nextRecheckAt?: string; lastError?: string
+    }>
+  }
+  localAggregation?: {
+    eligiblePositions: number; awaitingInputPositions: number; identityConflictPositions: number
+    syntheticIdentityTasks: number; selectedPositions: number; publishedPositions: number; failedPositions: number
+  }
+  fullCoverage?: {
+    validPositions: number; fullPositions: number; manualPositions: number; suspectPositions: number
+    previewPositions: number; ratio: number; latestFullChapterIndex: number; latestFullChapterTitle: string
+    continuousReadableThroughIndex: number
+  }
+  blocker?: { chapterIndex: number; title: string; reason: string; nextEligibleAt: string; lastErrorCode: string } | null
+  identityConflicts?: { positions: number[]; syntheticTasks: Array<{ chapterId: string; chapterIndex: number; status: string }> }
+  suspectedNonBodyCount?: number
+  suspectedNonBody?: Array<{ chapterIndex: number; title: string; sourceWordCount: number; status: string }>
 }
 interface LibraryBookDetail {
   found?: boolean; aggregateBookId: string; displayName: string; displayAuthor: string
@@ -52,6 +82,7 @@ interface LibraryBookDetail {
   personalProgress?: { rangeStartIndex: number; rangeEndIndex: number; fullCount: number; previewCount: number; failedCount: number; pendingCount: number; continuousReadableThroughIndex: number; coverageRatio: number }
   provisioning?: ProvisioningSummary
   sourceSnapshotProgress?: SourceSnapshotProgress | null
+  diagnostics?: LibraryBookDiagnostics | null
 }
 interface LibraryChapterListItem {
   chapterId: string; chapterIndex: number; title: string; status: string; sourceId?: string; error?: string; isVip?: boolean; previewOnly?: boolean; sourceWordCount?: number; contentLength?: number; hasContent?: boolean; readChapterId?: string; manualSupplement?: boolean; manualSourceName?: string
@@ -87,9 +118,12 @@ function snapshotStatusLabel(status: string) {
 }
 
 function snapshotProgressMeta(source: SourceSnapshotProgressItem) {
-  const percent = Math.max(0, Math.min(100, source.percent || 0))
+  const hasTotal = Number(source.totalChapters) > 0
+  const percent = hasTotal && source.percent != null ? Math.max(0, Math.min(100, source.percent)) : null
   const color = source.status === "error" ? "#f43f5e" : source.status === "complete" ? "#10b981" : "#3b82f6"
-  const label = `${source.sourceName}抓取进度：${snapshotStatusLabel(source.status)}，已保存 ${source.fetchedChapters}/${source.totalChapters} 章`
+  const label = hasTotal
+    ? `${source.sourceName}抓取进度：${snapshotStatusLabel(source.status)}，已保存 ${source.fetchedChapters}/${source.totalChapters} 章`
+    : `${source.sourceName}抓取进度：${snapshotStatusLabel(source.status)}，已保存 ${source.fetchedChapters} 章（目录总数未知）`
   return { percent, color, label }
 }
 
@@ -137,51 +171,19 @@ export function LibraryBookDetailPage() {
   const [actionNotice, setActionNotice] = useState<{ pending: boolean; text: string } | null>(null)
   const [liveProgress, setLiveProgress] = useState<{ bookId: string; step: string } | null>(null)
   const [manualTarget, setManualTarget] = useState<LibraryChapterListItem | null>(null)
+  const [crossPositionOpen, setCrossPositionOpen] = useState(false)
 
-  const { data: book, isLoading, error: bookError, refetch: refetchBook } = useQuery<LibraryBookDetail | null>({
-    queryKey: ["library", "book", bookId, "summary"],
-    queryFn: () => isAdmin ? api.libraryBookSummary(bookId!) : api.subscribe.book(bookId!),
-    enabled: !!bookId,
-    refetchInterval: 5000,
-    refetchOnWindowFocus: "always",
-  })
-  const { data: chaptersData, isFetching: chaptersFetching, error: chaptersError, refetch: refetchChapters } = useQuery({
-    queryKey: ["library", "book", bookId, "chapters", { status: chapterStatusFilter, keyword: chapterKeyword, page: chapterPage }],
-    queryFn: () => {
-      const params: Record<string, string> = { page: String(chapterPage), pageSize: "200" }
-      if (chapterStatusFilter !== "all") params.status = chapterStatusFilter
-      if (chapterKeyword) params.keyword = chapterKeyword
-      return isAdmin ? api.libraryBookChapters(bookId!, params) : api.subscribe.chapters(bookId!, params)
-    },
-    enabled: !!bookId,
-    refetchInterval: 5000,
-    refetchOnWindowFocus: "always",
-  })
-
-  const refreshQueries = useCallback(async () => {
+  const refreshBookQueries = useCallback(async (targetBookId: string) => {
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["library", "book", bookId] }),
+      queryClient.invalidateQueries({ queryKey: ["library", "book", targetBookId] }),
       queryClient.invalidateQueries({ queryKey: ["library", isAdmin ? "admin" : "mine"] }),
     ])
-  }, [bookId, isAdmin, queryClient])
-  const liveRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const refreshFromLiveRecord = useCallback((record: LogRecord) => {
-    const step = typeof record.payload?.step === "string" ? record.payload.step.trim() : ""
-    if (step) {
-      setLiveProgress({
-        bookId: bookId || "",
-        step: record.chapterIndex ? `第 ${record.chapterIndex} 章 · ${step}` : step,
-      })
-    }
-    if (document.visibilityState === "hidden" || liveRefreshTimerRef.current) return
-    liveRefreshTimerRef.current = setTimeout(() => {
-      liveRefreshTimerRef.current = null
-      void refreshQueries()
-    }, 1000)
-  }, [bookId, refreshQueries])
-  useEffect(() => () => {
-    if (liveRefreshTimerRef.current) clearTimeout(liveRefreshTimerRef.current)
-  }, [bookId])
+  }, [isAdmin, queryClient])
+  const refreshQueries = useCallback(async () => {
+    if (!bookId) return
+    await refreshBookQueries(bookId)
+  }, [bookId, refreshBookQueries])
+
   const actionMutation = useMutation({
     mutationFn: (action: string) => executeLibraryBookMaintenanceAction(bookId!, action),
     onMutate: (action) => setActionNotice({ pending: true, text: `${maintenanceActionLabels[action] || "维护操作"}正在执行…` }),
@@ -219,6 +221,78 @@ export function LibraryBookDetailPage() {
       void refreshQueries()
     },
   })
+  const maintenanceBusy = actionMutation.isPending || chapterProcessMutation.isPending || deleteMutation.isPending || subscriptionMutation.isPending || processingSettingsMutation.isPending
+
+  const [pageVisible, setPageVisible] = useState(() => typeof document === "undefined" || document.visibilityState !== "hidden")
+  const coalescerRef = useRef<BookInvalidationCoalescer | null>(null)
+  useEffect(() => {
+    const coalescer = createBookInvalidationCoalescer((targetBookId) => refreshBookQueries(targetBookId))
+    coalescerRef.current = coalescer
+    return () => {
+      coalescer.cancel()
+      coalescerRef.current = null
+    }
+  }, [refreshBookQueries])
+
+  const { data: book, isLoading, error: bookError, refetch: refetchBook } = useQuery<LibraryBookDetail | null>({
+    queryKey: ["library", "book", bookId, "summary"],
+    queryFn: () => isAdmin ? api.libraryBookSummary(bookId!) : api.subscribe.book(bookId!),
+    enabled: !!bookId,
+    refetchInterval: (query) => resolveBookPollInterval(query.state.data, {
+      isAdmin,
+      visible: pageVisible,
+      maintenanceBusy,
+    }),
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
+  })
+
+  const chaptersPollInterval = resolveBookPollInterval(book, {
+    isAdmin,
+    visible: pageVisible,
+    maintenanceBusy,
+  })
+  const { data: chaptersData, isFetching: chaptersFetching, error: chaptersError, refetch: refetchChapters } = useQuery({
+    queryKey: ["library", "book", bookId, "chapters", { status: chapterStatusFilter, keyword: chapterKeyword, page: chapterPage }],
+    queryFn: () => {
+      const params: Record<string, string> = { page: String(chapterPage), pageSize: "200" }
+      if (chapterStatusFilter !== "all") params.status = chapterStatusFilter
+      if (chapterKeyword) params.keyword = chapterKeyword
+      return isAdmin ? api.libraryBookChapters(bookId!, params) : api.subscribe.chapters(bookId!, params)
+    },
+    enabled: !!bookId,
+    refetchInterval: chaptersPollInterval,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
+  })
+
+  const refreshFromLiveRecord = useCallback((record: LogRecord) => {
+    if (record.bookId && bookId && record.bookId !== bookId) return
+    const step = typeof record.payload?.step === "string" ? record.payload.step.trim() : ""
+    if (step) {
+      setLiveProgress({
+        bookId: bookId || "",
+        step: record.chapterIndex ? `第 ${record.chapterIndex} 章 · ${step}` : step,
+      })
+    }
+    if (!bookId) return
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return
+    coalescerRef.current?.schedule(bookId)
+  }, [bookId])
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      const visible = document.visibilityState !== "hidden"
+      setPageVisible(visible)
+      if (!bookId) return
+      if (visible) {
+        coalescerRef.current?.flushNow(bookId)
+      } else {
+        coalescerRef.current?.cancel(bookId)
+      }
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange)
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange)
+  }, [bookId])
 
   const chapterBodyQuery = useQuery({
     queryKey: ["library", "chapter-body", readingChapter?.readChapterId],
@@ -227,7 +301,6 @@ export function LibraryBookDetailPage() {
       : api.subscribe.chapter(readingChapter!.readChapterId!),
     enabled: !!(readingChapter?.readChapterId),
   })
-  const maintenanceBusy = actionMutation.isPending || chapterProcessMutation.isPending || deleteMutation.isPending || subscriptionMutation.isPending || processingSettingsMutation.isPending
 
   if (isLoading) return <div className="flex min-h-[300px] items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-slate-400" /></div>
   if (bookError) return (
@@ -276,6 +349,7 @@ export function LibraryBookDetailPage() {
   const sourceMap = book.sourceMapSummary || []
   const provisioning = book.provisioning
   const snapshotProgress = book.sourceSnapshotProgress
+  const diagnostics = book.diagnostics
   const snapshotBySource = new Map((snapshotProgress?.sources || []).map((source) => [source.sourceId, source]))
   const progressStep = (liveProgress && liveProgress.bookId === bookId ? liveProgress.step : "")
     || (pendingCount > 0 ? (displayStatus === "paused" ? "处理已暂停" : "等待处理任务") : trackingMessage || "当前章节处理完成")
@@ -354,6 +428,7 @@ export function LibraryBookDetailPage() {
                     <button disabled={maintenanceBusy} className="w-full text-left px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50" onClick={() => actionMutation.mutate("refresh-sources")}>刷新源映射</button>
                     <button disabled={maintenanceBusy} className="w-full text-left px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50" onClick={() => actionMutation.mutate("repair")}>重新计算状态</button>
                     <button disabled={maintenanceBusy} className="w-full text-left px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50" onClick={() => actionMutation.mutate("rebuild")}>重建</button>
+                    <button type="button" disabled={maintenanceBusy} className="w-full text-left px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50" onClick={() => setCrossPositionOpen(true)}>历史复核建议</button>
                     <div className="h-px bg-slate-100 my-1" />
                     <button disabled={maintenanceBusy} className="w-full text-left px-4 py-2 text-sm text-rose-600 hover:bg-rose-50 disabled:opacity-50 flex items-center" onClick={() => { if (confirm("确定要删除这本书吗？此操作不可逆，将同时移除所有用户对此书的订阅及相关章节数据。")) deleteMutation.mutate() }}>
                       <Trash2 className="h-3 w-3 mr-2" /> 删除书籍
@@ -491,6 +566,47 @@ export function LibraryBookDetailPage() {
                 </div>
               </div>
             </div>
+            {diagnostics ? (
+              <details className="border-t border-slate-100 pt-4" data-testid="book-diagnostics">
+                <summary className="cursor-pointer select-none text-xs font-bold text-slate-400 uppercase tracking-wider">
+                  处理诊断
+                </summary>
+                <div className="mt-3 space-y-3 text-xs text-slate-600">
+                  <div className="grid grid-cols-2 gap-y-2">
+                    <div className="text-slate-500">目录已发现</div>
+                    <div className="text-right text-slate-900">{diagnostics.catalogDiscovered?.positions ?? 0} 章</div>
+                    <div className="text-slate-500">本地已发布</div>
+                    <div className="text-right text-slate-900">{diagnostics.localAggregation?.publishedPositions ?? 0} 章</div>
+                    <div className="text-slate-500">全文覆盖</div>
+                    <div className="text-right text-slate-900">
+                      {diagnostics.fullCoverage?.fullPositions ?? 0} / {diagnostics.fullCoverage?.validPositions ?? 0} 章
+                    </div>
+                    <div className="text-slate-500">等待输入</div>
+                    <div className="text-right text-slate-900">{diagnostics.localAggregation?.awaitingInputPositions ?? 0} 章</div>
+                    <div className="text-slate-500">身份冲突</div>
+                    <div className="text-right text-slate-900">{diagnostics.localAggregation?.identityConflictPositions ?? 0} 处</div>
+                    <div className="text-slate-500">疑似非正文</div>
+                    <div className="text-right text-slate-900">{diagnostics.suspectedNonBodyCount ?? 0} 章</div>
+                  </div>
+                  {diagnostics.fullCoverage?.latestFullChapterIndex ? (
+                    <div className="rounded-lg border border-slate-100 bg-slate-50 p-3 text-slate-600">
+                      最近完整正文：第 {diagnostics.fullCoverage.latestFullChapterIndex} 章
+                      {diagnostics.fullCoverage.latestFullChapterTitle ? ` · ${diagnostics.fullCoverage.latestFullChapterTitle}` : ""}
+                    </div>
+                  ) : null}
+                  {diagnostics.blocker ? (
+                    <div className="rounded-lg border border-orange-100 bg-orange-50 p-3 text-orange-700">
+                      阻断点：第 {diagnostics.blocker.chapterIndex} 章
+                      {diagnostics.blocker.title ? ` · ${diagnostics.blocker.title}` : ""}
+                      <span className="mt-1 block text-orange-600">
+                        {diagnostics.blocker.reason}
+                        {diagnostics.blocker.nextEligibleAt ? ` · 下次资格 ${formatDate(diagnostics.blocker.nextEligibleAt)}` : ""}
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+              </details>
+            ) : null}
               </>
             ) : (
               <div className="grid gap-6 sm:grid-cols-2">
@@ -563,7 +679,7 @@ export function LibraryBookDetailPage() {
                           return <TableRow
                             key={s.sourceId}
                             title={progress?.label}
-                            style={progress ? {
+                            style={progress && progress.percent != null ? {
                               backgroundImage: `linear-gradient(to right, ${progress.color} ${progress.percent}%, transparent ${progress.percent}%)`,
                               backgroundPosition: "left bottom",
                               backgroundRepeat: "no-repeat",
@@ -572,7 +688,7 @@ export function LibraryBookDetailPage() {
                           >
                             <TableCell className="py-2 text-xs">
                               {s.sourceName || s.sourceId}
-                              {progress && <span
+                              {progress && progress.percent != null && <span
                                 className="sr-only"
                                 role="progressbar"
                                 aria-label={progress.label}
@@ -810,6 +926,14 @@ export function LibraryBookDetailPage() {
         onOpenChange={(open) => { if (!open) setManualTarget(null) }}
         onApplied={() => { void refreshQueries() }}
       />
+      {isAdmin && (
+        <CrossPositionRecoveryDialog
+          bookId={bookId!}
+          open={crossPositionOpen}
+          onOpenChange={setCrossPositionOpen}
+          onChanged={() => { void refreshQueries() }}
+        />
+      )}
     </div>
   )
 }

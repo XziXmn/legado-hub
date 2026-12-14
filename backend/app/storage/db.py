@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
 
 from app.config import DATA_DIR, DB_PATH
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 16
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -460,6 +461,178 @@ CREATE TABLE IF NOT EXISTS aggregate_source_snapshot_runs (
 
 CREATE INDEX IF NOT EXISTS idx_aggregate_source_snapshot_runs_book
     ON aggregate_source_snapshot_runs (aggregate_book_id, status);
+
+CREATE TABLE IF NOT EXISTS source_sync_states (
+    aggregate_book_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_book_id TEXT NOT NULL DEFAULT '',
+    mapping_generation INTEGER NOT NULL DEFAULT 1,
+    catalog_version INTEGER NOT NULL DEFAULT 0,
+    last_live_success_at TEXT,
+    last_attempt_at TEXT,
+    next_catalog_check_at TEXT,
+    history_cursor INTEGER NOT NULL DEFAULT 0,
+    pending_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'idle',
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (aggregate_book_id, source_id, source_book_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_source_sync_states_due
+    ON source_sync_states (next_catalog_check_at, status);
+
+CREATE TABLE IF NOT EXISTS source_catalog_entries (
+    aggregate_book_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_book_id TEXT NOT NULL DEFAULT '',
+    source_chapter_id TEXT NOT NULL,
+    raw_order INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    volume_title TEXT NOT NULL DEFAULT '',
+    raw_url TEXT NOT NULL DEFAULT '',
+    stable_id_verified INTEGER NOT NULL DEFAULT 1,
+    last_seen_generation INTEGER NOT NULL DEFAULT 1,
+    collect_status TEXT NOT NULL DEFAULT 'uncollected',
+    latest_version_id TEXT NOT NULL DEFAULT '',
+    best_full_version_id TEXT NOT NULL DEFAULT '',
+    last_attempt_at TEXT,
+    next_recheck_at TEXT,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (aggregate_book_id, source_id, source_book_id, source_chapter_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_source_catalog_entries_due
+    ON source_catalog_entries (
+        aggregate_book_id, source_id, collect_status, next_recheck_at
+    );
+CREATE INDEX IF NOT EXISTS idx_source_catalog_entries_verified
+    ON source_catalog_entries (stable_id_verified, collect_status);
+
+CREATE TABLE IF NOT EXISTS source_chapter_versions (
+    version_id TEXT PRIMARY KEY,
+    aggregate_book_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_book_id TEXT NOT NULL DEFAULT '',
+    source_chapter_id TEXT NOT NULL,
+    raw_content_hash TEXT NOT NULL DEFAULT '',
+    clean_content_hash TEXT NOT NULL DEFAULT '',
+    content_path TEXT NOT NULL DEFAULT '',
+    parser_version TEXT NOT NULL DEFAULT '',
+    pagination_end_reason TEXT NOT NULL DEFAULT '',
+    is_complete INTEGER NOT NULL DEFAULT 1,
+    quality_flag TEXT NOT NULL DEFAULT 'ok',
+    content_length INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT DEFAULT (datetime('now')),
+    last_seen_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_source_chapter_versions_identity
+    ON source_chapter_versions (
+        aggregate_book_id, source_id, source_book_id, source_chapter_id,
+        raw_content_hash, parser_version
+    );
+
+CREATE INDEX IF NOT EXISTS idx_source_chapter_versions_chapter
+    ON source_chapter_versions (aggregate_book_id, source_id, source_chapter_id);
+
+CREATE TABLE IF NOT EXISTS target_chapter_bindings (
+    aggregate_book_id TEXT NOT NULL,
+    target_chapter_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_book_id TEXT NOT NULL DEFAULT '',
+    source_chapter_id TEXT NOT NULL,
+    source_version_id TEXT NOT NULL DEFAULT '',
+    anchor_version TEXT NOT NULL DEFAULT '',
+    match_basis TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.0,
+    policy_version TEXT NOT NULL DEFAULT '',
+    pending_generation INTEGER NOT NULL DEFAULT 0,
+    processed_generation INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'candidate',
+    reject_reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (
+        aggregate_book_id, target_chapter_id, source_id,
+        source_book_id, source_chapter_id
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_target_chapter_bindings_pending
+    ON target_chapter_bindings (aggregate_book_id, status, pending_generation);
+
+CREATE TABLE IF NOT EXISTS collector_budget_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    aggregate_book_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    window_type TEXT NOT NULL,
+    window_key TEXT NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_collector_budget_usage_window
+    ON collector_budget_usage (
+        aggregate_book_id, source_id, window_type, window_key
+    );
+
+CREATE TABLE IF NOT EXISTS chapter_publication_journal (
+    operation_id TEXT PRIMARY KEY,
+    aggregate_book_id TEXT NOT NULL,
+    chapter_index INTEGER NOT NULL DEFAULT 0,
+    target_chapter_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'prepared',
+    old_file TEXT NOT NULL DEFAULT '',
+    new_file TEXT NOT NULL DEFAULT '',
+    old_publish_version INTEGER NOT NULL DEFAULT 0,
+    new_publish_version INTEGER NOT NULL DEFAULT 0,
+    old_hash TEXT NOT NULL DEFAULT '',
+    new_hash TEXT NOT NULL DEFAULT '',
+    old_status TEXT NOT NULL DEFAULT '',
+    new_status TEXT NOT NULL DEFAULT '',
+    preview_only INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_chapter_publication_journal_state
+    ON chapter_publication_journal (aggregate_book_id, state);
+
+CREATE TABLE IF NOT EXISTS public_book_catalog_index (
+    source_id TEXT NOT NULL,
+    source_book_key TEXT NOT NULL,
+    source_book_id TEXT NOT NULL DEFAULT '',
+    source_name TEXT NOT NULL DEFAULT '',
+    raw_book_url TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    display_author TEXT NOT NULL DEFAULT '',
+    normalized_name TEXT NOT NULL DEFAULT '',
+    normalized_author TEXT NOT NULL DEFAULT '',
+    simplified_name TEXT NOT NULL DEFAULT '',
+    simplified_author TEXT NOT NULL DEFAULT '',
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    cover_url TEXT NOT NULL DEFAULT '',
+    intro TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    last_chapter TEXT NOT NULL DEFAULT '',
+    word_count TEXT NOT NULL DEFAULT '',
+    verified_at TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at TEXT NOT NULL,
+    availability_status TEXT NOT NULL DEFAULT 'available',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (source_id, source_book_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_public_book_catalog_norm_name
+    ON public_book_catalog_index (normalized_name, availability_status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_public_book_catalog_simp_name
+    ON public_book_catalog_index (simplified_name, availability_status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_public_book_catalog_norm_author
+    ON public_book_catalog_index (normalized_author, availability_status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_public_book_catalog_expires
+    ON public_book_catalog_index (expires_at);
 """
 
 
@@ -606,6 +779,63 @@ def _migrate_book_search_cache(conn: sqlite3.Connection) -> None:
             ON book_search_cache (source_id, raw_book_url)
         """
     )
+
+
+_INITIALIZED_DB_LOCK = threading.Lock()
+_INITIALIZED_DB_KEYS: set[tuple[str, int, int]] = set()
+
+
+def _db_cache_key(path: Path) -> tuple[str, int, int]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return (str(path.resolve()), 0, 0)
+    return (str(path.resolve()), int(stat.st_dev), int(stat.st_ino))
+
+
+def _schema_version_is_current(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'version'"
+        ).fetchone()
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        conn.close()
+    return bool(row) and str(row[0]) == str(SCHEMA_VERSION)
+
+
+def ensure_database_initialized(db_path: Path | None = None) -> str:
+    """Initialize a database once per process for hot read/write paths.
+
+    ``initialize_database`` always re-runs the idempotent migration, which is
+    correct for tests and tooling but issues a ``BEGIN IMMEDIATE`` write on
+    every search connection. This helper memoizes the resolved file identity
+    (path + device + inode) so a deleted or recreated file is initialized again.
+    ``reset_initialized_db_cache`` clears the memo for tests that deliberately
+    downgrade the schema version.
+    """
+    path = Path(db_path or DB_PATH)
+    key = _db_cache_key(path)
+    with _INITIALIZED_DB_LOCK:
+        already_initialized = key in _INITIALIZED_DB_KEYS
+    if already_initialized and key[2] != 0 and _schema_version_is_current(path):
+        return str(path)
+    result = initialize_database(path)
+    with _INITIALIZED_DB_LOCK:
+        _INITIALIZED_DB_KEYS.add(_db_cache_key(path))
+    return result
+
+
+def reset_initialized_db_cache() -> None:
+    with _INITIALIZED_DB_LOCK:
+        _INITIALIZED_DB_KEYS.clear()
 
 
 def _current_schema_version(conn: sqlite3.Connection) -> int:

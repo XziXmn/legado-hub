@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import time
-from typing import Any, Awaitable, Callable
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from app.core.app_config import AppConfig
 from app.services.cookie_store import CookieStore
+from app.services.source_capability_health import (
+    SourceCapabilityHealth,
+    classify_failure_kind,
+)
 from app.source_plugins.loader import PluginLoader
 from app.source_plugins.context import CookieJar, PluginContext
 from app.source_plugins.fetcher import Fetcher
@@ -31,23 +38,180 @@ from app.source_plugins.id_codec import encode_book_id, encode_chapter_id
 import threading
 
 
+_VALID_PRIORITIES = ("interactive", "background")
+_REQUEST_PRIORITY: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "legadohub_request_priority",
+    default="background",
+)
+
+
+def _normalize_priority(priority: str | None) -> str:
+    value = str(priority or "").strip().lower()
+    return "interactive" if value == "interactive" else "background"
+
+
+def current_request_priority() -> str:
+    """Return the priority bound to the current task context."""
+    return _normalize_priority(_REQUEST_PRIORITY.get())
+
+
+@contextmanager
+def request_priority(priority: str):
+    """Bind an interactive/background priority for the enclosed ``await`` chain."""
+    token = _REQUEST_PRIORITY.set(_normalize_priority(priority))
+    try:
+        yield
+    finally:
+        _REQUEST_PRIORITY.reset(token)
+
+
+class _PrioritySemaphore:
+    """Bounded slot pool that lets interactive callers take the next free slot.
+
+    Work already running is never cancelled: a background request finishes its
+    turn and then the releasing slot goes to the interactive queue first. A
+    background waiter is still guaranteed a turn after
+    ``max_consecutive_interactive`` interactive handoffs, so a busy reader
+    cannot starve aggregation.
+    """
+
+    def __init__(self, capacity: int, *, max_consecutive_interactive: int = 4):
+        self.capacity = max(1, int(capacity))
+        self.max_consecutive_interactive = max(1, int(max_consecutive_interactive))
+        self._active = 0
+        self._consecutive_interactive = 0
+        self._interactive_waiters: deque[asyncio.Future[None]] = deque()
+        self._background_waiters: deque[asyncio.Future[None]] = deque()
+        self.interactive_granted = 0
+        self.background_granted = 0
+        self.interactive_waits = 0
+        self.background_waits = 0
+
+    def _grant(self, priority: str) -> None:
+        self._active += 1
+        if priority == "interactive":
+            self.interactive_granted += 1
+            self._consecutive_interactive += 1
+        else:
+            self.background_granted += 1
+            self._consecutive_interactive = 0
+
+    def _drop_cancelled(self) -> None:
+        for queue in (self._interactive_waiters, self._background_waiters):
+            while queue and queue[0].done() and queue[0].cancelled():
+                queue.popleft()
+
+    def _discard(self, waiter: asyncio.Future[None]) -> None:
+        for queue in (self._interactive_waiters, self._background_waiters):
+            try:
+                queue.remove(waiter)
+            except ValueError:
+                continue
+
+    def _pop_next(self) -> tuple[asyncio.Future[None] | None, str]:
+        self._drop_cancelled()
+        while self._interactive_waiters and self._interactive_waiters[0].done():
+            self._interactive_waiters.popleft()
+        while self._background_waiters and self._background_waiters[0].done():
+            self._background_waiters.popleft()
+        interactive_first = bool(self._interactive_waiters) and (
+            not self._background_waiters
+            or self._consecutive_interactive < self.max_consecutive_interactive
+        )
+        if interactive_first:
+            return self._interactive_waiters.popleft(), "interactive"
+        if self._background_waiters:
+            return self._background_waiters.popleft(), "background"
+        if self._interactive_waiters:
+            return self._interactive_waiters.popleft(), "interactive"
+        return None, ""
+
+    async def acquire(self, priority: str = "background") -> None:
+        eff = _normalize_priority(priority)
+        self._drop_cancelled()
+        if self._active < self.capacity and not self._interactive_waiters and not self._background_waiters:
+            self._grant(eff)
+            return
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        if eff == "interactive":
+            self._interactive_waiters.append(waiter)
+            self.interactive_waits += 1
+        else:
+            self._background_waiters.append(waiter)
+            self.background_waits += 1
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            handed_over = waiter.done() and not waiter.cancelled()
+            self._discard(waiter)
+            if handed_over:
+                # The slot was handed over just as this caller was cancelled;
+                # give it back instead of leaking capacity.
+                self.release()
+            raise
+
+    def release(self) -> None:
+        if self._active > 0:
+            self._active -= 1
+        while self._active < self.capacity:
+            waiter, priority = self._pop_next()
+            if waiter is None:
+                self._consecutive_interactive = 0
+                return
+            self._grant(priority)
+            waiter.set_result(None)
+
+    @asynccontextmanager
+    async def slot(self, priority: str = "background") -> AsyncIterator[None]:
+        await self.acquire(priority)
+        try:
+            yield
+        finally:
+            self.release()
+
+    async def __aenter__(self) -> "_PrioritySemaphore":
+        await self.acquire(current_request_priority())
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "capacity": self.capacity,
+            "active": self._active,
+            "interactiveGranted": self.interactive_granted,
+            "backgroundGranted": self.background_granted,
+            "interactiveWaits": self.interactive_waits,
+            "backgroundWaits": self.background_waits,
+        }
+
+
 class _PluginRateLimiter:
     """Host-owned limiter for a plugin's declared operational envelope."""
 
     def __init__(self, *, concurrency: int, min_interval_ms: int):
-        self._semaphore = asyncio.Semaphore(concurrency)
+        self._semaphore = _PrioritySemaphore(concurrency)
         self._interval_lock = asyncio.Lock()
         self._min_interval_seconds = min_interval_ms / 1000.0
         self._next_start_at = 0.0
 
-    async def run(self, operation: Callable[[], Awaitable[Any]]) -> Any:
-        async with self._semaphore:
+    async def run(
+        self,
+        operation: Callable[[], Awaitable[Any]],
+        *,
+        priority: str | None = None,
+    ) -> Any:
+        async with self._semaphore.slot(priority or current_request_priority()):
             if self._min_interval_seconds:
                 async with self._interval_lock:
                     while (wait_seconds := self._next_start_at - time.monotonic()) > 0:
                         await asyncio.sleep(wait_seconds)
                     self._next_start_at = time.monotonic() + self._min_interval_seconds
             return await operation()
+
+    def stats(self) -> dict[str, int]:
+        return self._semaphore.stats()
 
 
 class PluginScheduler:
@@ -60,11 +224,12 @@ class PluginScheduler:
         self._plugins: dict[str, LoadedPlugin] = {}
         self.config = self._default_config() if config is None else config
         self._cookie_store = CookieStore()
-        self._official_source_queue = asyncio.Semaphore(3)
-        self._browser_source_queue = asyncio.Semaphore(
+        self._official_source_queue = _PrioritySemaphore(3)
+        self._browser_source_queue = _PrioritySemaphore(
             self._positive_int(self.config.get("browser_source_concurrency"), 3)
         )
         self._plugin_rate_limiters: dict[str, _PluginRateLimiter] = {}
+        self.capability_health = SourceCapabilityHealth()
         self._load_plugins()
 
     def _default_config(self) -> dict:
@@ -120,13 +285,21 @@ class PluginScheduler:
         """Run fast/reliable sources first for better partial results.
 
         Official sources are still kept first when they are included. Ordering
-        is based purely on runtime metadata (priority, name); no persistent
-        health table is consulted.
+        uses runtime metadata (priority, name) and only demotes a source whose
+        ``search`` capability is currently inside an observed cooldown. Sources
+        with no samples keep exactly their previous position.
         """
+
         def sort_key(plugin: LoadedPlugin) -> tuple:
             priority = getattr(plugin.metadata, "priority", 50) or 50
+            cooling = (
+                1
+                if self.capability_health.is_cooling_down(plugin.metadata.id, "search")
+                else 0
+            )
             return (
                 0 if plugin.metadata.is_official_source() else 1,
+                cooling,
                 priority,
                 plugin.metadata.name or "",
                 plugin.metadata.id,
@@ -268,8 +441,11 @@ class PluginScheduler:
         operation: Callable[[], Awaitable[Any]],
         *,
         timeout: float | None,
+        priority: str | None = None,
     ) -> Any:
         """Queue official and browser traffic before applying the operation timeout."""
+        effective_priority = _normalize_priority(priority or current_request_priority())
+
         async def run() -> Any:
             if timeout is None:
                 return await operation()
@@ -280,21 +456,61 @@ class PluginScheduler:
         async def run_limited() -> Any:
             if limiter is None:
                 return await run()
-            return await limiter.run(run)
+            return await limiter.run(run, priority=effective_priority)
 
         if plugin.metadata.is_official_source():
-            async with self._official_source_queue:
+            async with self._queue_slot(self._official_source_queue, effective_priority):
                 return await run_limited()
         browser_mode = (getattr(plugin.metadata, "browser", {}) or {}).get("mode")
         if browser_mode in {"required", "optional"}:
-            async with self._browser_source_queue:
+            async with self._queue_slot(self._browser_source_queue, effective_priority):
                 return await run_limited()
         return await run_limited()
 
-    async def search_one(self, plugin_id: str, keyword: str, page: int = 1) -> dict:
+    @staticmethod
+    def _queue_slot(queue: Any, priority: str) -> Any:
+        """Adapt a priority-aware slot pool, tolerating a bare semaphore.
+
+        Tests and older embeddings may inject a plain ``asyncio.Semaphore`` into
+        ``_official_source_queue`` / ``_browser_source_queue``. Only
+        :class:`_PrioritySemaphore` exposes ``slot(priority)``, so fall back to
+        the semaphore itself instead of raising ``AttributeError``.
+        """
+        slot = getattr(queue, "slot", None)
+        if callable(slot):
+            return slot(priority)
+        return queue
+
+    def priority_metrics(self) -> dict[str, Any]:
+        """Expose queue/limiter slot accounting per priority lane."""
+
+        def _stats(obj: Any) -> dict[str, int]:
+            fn = getattr(obj, "stats", None)
+            return fn() if callable(fn) else {}
+
+        limiters = getattr(self, "_plugin_rate_limiters", None) or {}
+        return {
+            "officialQueue": _stats(getattr(self, "_official_source_queue", None)),
+            "browserQueue": _stats(getattr(self, "_browser_source_queue", None)),
+            "pluginLimiters": {
+                plugin_id: _stats(limiter)
+                for plugin_id, limiter in limiters.items()
+            },
+        }
+
+    async def search_one(
+        self,
+        plugin_id: str,
+        keyword: str,
+        page: int = 1,
+        *,
+        priority: str = "interactive",
+    ) -> dict:
         """Search a single plugin and return normalized items/errors.
 
         This is the per-source primitive used by the host SearchCoordinator.
+        A reader-initiated search defaults to the interactive lane so it takes
+        the next free plugin slot ahead of background aggregation traffic.
         """
         plugin = self._plugins.get(plugin_id)
         if not plugin or "search" not in plugin.capabilities:
@@ -306,6 +522,7 @@ class PluginScheduler:
                 plugin,
                 lambda: plugin.source.search(ctx, keyword, page),
                 timeout=self.search_timeout_for_plugin(plugin),
+                priority=priority,
             )
             latency_ms = int((time.perf_counter() - t0) * 1000)
             items = []
@@ -315,6 +532,13 @@ class PluginScheduler:
                     item.setdefault("sourceName", plugin.metadata.name)
                     items.append(item)
             self._trace_success(ctx, plugin.metadata.id, "search", latency_ms)
+            self.capability_health.record_success(
+                plugin.metadata.id,
+                "search",
+                latency_ms=latency_ms,
+                has_results=bool(items),
+                first_hit_ms=latency_ms if items else None,
+            )
             return {"items": items, "error": None, "latencyMs": latency_ms, "proxyUsed": bool(ctx.proxy_url)}
         except asyncio.TimeoutError:
             latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -332,11 +556,31 @@ class PluginScheduler:
                 extra=extra,
             )
             self._trace_failure(ctx, plugin.metadata.id, "search", code, message)
+            self.capability_health.record_failure(
+                plugin.metadata.id,
+                "search",
+                failure_kind=classify_failure_kind(
+                    code,
+                    message,
+                    proxy_used=bool(ctx.proxy_url),
+                ),
+                latency_ms=latency_ms,
+            )
             return {"items": [], "error": err, "latencyMs": latency_ms, "proxyUsed": bool(ctx.proxy_url)}
         except Exception as exc:
             latency_ms = int((time.perf_counter() - t0) * 1000)
             err = self._failure_for_exception(plugin, "search", exc)
             self._trace_failure(ctx, plugin.metadata.id, "search", err.get("code", "PLUGIN_RUNTIME_ERROR"), err.get("message", str(exc)))
+            self.capability_health.record_failure(
+                plugin.metadata.id,
+                "search",
+                failure_kind=classify_failure_kind(
+                    err.get("code", ""),
+                    err.get("message", str(exc)),
+                    proxy_used=bool(ctx.proxy_url),
+                ),
+                latency_ms=latency_ms,
+            )
             return {"items": [], "error": err, "latencyMs": latency_ms, "proxyUsed": bool(ctx.proxy_url)}
         finally:
             await ctx._fetcher.close()
@@ -518,7 +762,13 @@ class PluginScheduler:
             },
         }
 
-    async def detail(self, source_id: str, book_url: str) -> dict:
+    async def detail(
+        self,
+        source_id: str,
+        book_url: str,
+        *,
+        priority: str | None = None,
+    ) -> dict:
         plugin = self._plugins.get(source_id)
         if not plugin or "detail" not in plugin.capabilities:
             return {"implemented": True, "data": None, "debug": {"error": f"plugin not found or no detail capability: {source_id}"}}
@@ -528,6 +778,7 @@ class PluginScheduler:
                 plugin,
                 lambda: plugin.source.detail(ctx, book_url),
                 timeout=self.timeout_for_plugin(plugin),
+                priority=priority,
             )
             if isinstance(raw, dict):
                 raw.setdefault("sourceId", source_id)
@@ -540,16 +791,24 @@ class PluginScheduler:
         finally:
             await ctx._fetcher.close()
 
-    async def toc(self, source_id: str, toc_url: str) -> dict:
+    async def toc(
+        self,
+        source_id: str,
+        toc_url: str,
+        *,
+        priority: str | None = None,
+    ) -> dict:
         plugin = self._plugins.get(source_id)
         if not plugin or "toc" not in plugin.capabilities:
             return {"implemented": True, "bookId": "", "chapters": [], "debug": {"error": f"plugin not found or no toc capability: {source_id}"}}
         ctx = self._make_ctx(source_id)
+        t0 = time.perf_counter()
         try:
             raw_items = await self._call_plugin(
                 plugin,
                 lambda: plugin.source.toc(ctx, toc_url),
                 timeout=self.toc_timeout_for_plugin(plugin),
+                priority=priority,
             )
             chapters = []
             for item in raw_items or []:
@@ -566,27 +825,61 @@ class PluginScheduler:
                     ch_id = ch.get("chapterId") or encode_chapter_id(source_id, ch_url)
                     ch["chapterId"] = ch_id
                     ch["chapterUrl"] = f"{base_api}/api/legado/chapter/{ch_id}"
+            self.capability_health.record_success(
+                source_id,
+                "toc",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                has_results=bool(chapters),
+            )
             return {"implemented": True, "bookId": "", "chapters": chapters, "debug": {}}
         except Exception as exc:
             err = self._failure_for_exception(plugin, "toc", exc)
+            self.capability_health.record_failure(
+                source_id,
+                "toc",
+                failure_kind=classify_failure_kind(
+                    err.get("code", ""),
+                    err.get("message", str(exc)),
+                    proxy_used=bool(ctx.proxy_url),
+                ),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
             return {"implemented": True, "bookId": "", "chapters": [], "debug": {"error": err}}
         finally:
             await ctx._fetcher.close()
 
-    async def chapter(self, source_id: str, chapter_url: str) -> dict:
+    async def chapter(
+        self,
+        source_id: str,
+        chapter_url: str,
+        *,
+        priority: str | None = None,
+    ) -> dict:
         plugin = self._plugins.get(source_id)
         if not plugin or "chapter" not in plugin.capabilities:
             return {"implemented": True, "chapterId": "", "title": "", "content": "", "debug": {"error": f"plugin not found or no chapter capability: {source_id}"}}
         ctx = self._make_ctx(source_id)
+        t0 = time.perf_counter()
         try:
             raw = await self._call_plugin(
                 plugin,
                 lambda: plugin.source.chapter(ctx, chapter_url),
                 timeout=self.timeout_for_plugin(plugin),
+                priority=priority,
             )
             if isinstance(raw, dict):
                 raw.setdefault("sourceId", source_id)
                 debug = raw.get("debug", {}) if isinstance(raw.get("debug", {}), dict) else {}
+                content_text = str(raw.get("content", "") or "")
+                self.capability_health.record_success(
+                    source_id,
+                    "chapter_full",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    has_results=bool(content_text),
+                    empty_kind="auth_error"
+                    if (bool(raw.get("authRequired")) or bool(raw.get("isPaid")))
+                    else "empty_result",
+                )
                 return {
                     "implemented": True,
                     "chapterId": raw.get("chapterId", ""),
@@ -599,14 +892,36 @@ class PluginScheduler:
                     "extra": raw.get("extra", {}) if isinstance(raw.get("extra", {}), dict) else {},
                     "debug": debug,
                 }
+            self.capability_health.record_failure(
+                source_id,
+                "chapter_full",
+                failure_kind="empty_result",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
             return {"implemented": True, "chapterId": "", "title": "", "content": "", "debug": {}}
         except Exception as exc:
             err = self._failure_for_exception(plugin, "chapter", exc)
+            self.capability_health.record_failure(
+                source_id,
+                "chapter_full",
+                failure_kind=classify_failure_kind(
+                    err.get("code", ""),
+                    err.get("message", str(exc)),
+                    proxy_used=bool(ctx.proxy_url),
+                ),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
             return {"implemented": True, "chapterId": "", "title": "", "content": "", "debug": {"error": err}}
         finally:
             await ctx._fetcher.close()
 
-    async def chapter_reviews(self, source_id: str, chapter_url: str) -> dict:
+    async def chapter_reviews(
+        self,
+        source_id: str,
+        chapter_url: str,
+        *,
+        priority: str | None = None,
+    ) -> dict:
         plugin = self._plugins.get(source_id)
         if not plugin or "chapter_reviews" not in plugin.capabilities:
             return {
@@ -625,6 +940,7 @@ class PluginScheduler:
                 plugin,
                 lambda: plugin.source.chapter_reviews(ctx, chapter_url),
                 timeout=self.timeout_for_plugin(plugin),
+                priority=priority,
             )
             if not isinstance(raw, dict):
                 raw = {}

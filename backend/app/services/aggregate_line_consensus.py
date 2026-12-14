@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
 import unicodedata
+from collections import OrderedDict
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -22,6 +25,26 @@ MIN_ANCHOR_PEER_COUNT = 2
 MAX_REMOVABLE_BLOCK_PARAGRAPHS = 3
 MAX_REMOVAL_RATIO = 0.02
 
+LINE_CONSENSUS_POLICY_VERSION = "line-consensus-v1"
+LINE_CONSENSUS_CACHE_LIMIT = 512
+
+_PARAGRAPH_CACHE: "OrderedDict[str, str]" = OrderedDict()
+_PARAGRAPH_CACHE_LOCK = threading.Lock()
+
+
+def clear_line_consensus_cache() -> None:
+    with _PARAGRAPH_CACHE_LOCK:
+        _PARAGRAPH_CACHE.clear()
+
+
+def line_consensus_cache_stats() -> dict[str, Any]:
+    with _PARAGRAPH_CACHE_LOCK:
+        return {
+            "policyVersion": LINE_CONSENSUS_POLICY_VERSION,
+            "limit": LINE_CONSENSUS_CACHE_LIMIT,
+            "paragraphEntries": len(_PARAGRAPH_CACHE),
+        }
+
 
 def _paragraphs(content: str) -> list[tuple[int, str]]:
     """Return non-empty paragraphs with their original line indexes."""
@@ -34,8 +57,22 @@ def _paragraphs(content: str) -> list[tuple[int, str]]:
 
 def _normalize_paragraph(value: str) -> str:
     """Normalize Traditional Chinese, Unicode forms, punctuation and whitespace."""
-    simplified = str(to_simplified(unicodedata.normalize("NFKC", value)) or "")
-    return re.sub(r"[\W_]+", "", simplified.casefold())
+    raw = str(value or "")
+    cache_key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    with _PARAGRAPH_CACHE_LOCK:
+        cached = _PARAGRAPH_CACHE.get(cache_key)
+        if cached is not None:
+            _PARAGRAPH_CACHE.move_to_end(cache_key)
+    if cached is not None:
+        return cached
+    simplified = str(to_simplified(unicodedata.normalize("NFKC", raw)) or "")
+    normalized = re.sub(r"[\W_]+", "", simplified.casefold())
+    with _PARAGRAPH_CACHE_LOCK:
+        _PARAGRAPH_CACHE[cache_key] = normalized
+        _PARAGRAPH_CACHE.move_to_end(cache_key)
+        while len(_PARAGRAPH_CACHE) > LINE_CONSENSUS_CACHE_LIMIT:
+            _PARAGRAPH_CACHE.popitem(last=False)
+    return normalized
 
 
 def _paragraph_similarity(left: str, right: str) -> float:
@@ -255,21 +292,57 @@ def _anchor_bounded_unique_indexes(
     return removable
 
 
+def _resolve_family_key(source_id: str, family_map: dict[str, str] | None) -> str:
+    family_id = str((family_map or {}).get(source_id) or "").strip()
+    if family_id:
+        return family_id
+    return f"source:{source_id}"
+
+
 def purify_by_line_consensus(
     selected_content: str,
     candidates: list[dict[str, Any]],
     *,
     selected_source_id: str,
     chapter_title: str = "",
+    family_map: dict[str, str] | None = None,
+    suspected_correlated_sources: set[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Remove short source-unique insertions proven by two aligned peers."""
-    source_bodies: dict[str, str] = {}
+    """Remove short source-unique insertions proven by two aligned peers.
+
+    Votes are counted per independent source family: mirrors collapse into one
+    vote and suspected correlated sites are excluded from deletion evidence.
+    Without ``family_map`` every source id is its own family, which preserves
+    the historical behaviour.
+    """
+    suspected = set(suspected_correlated_sources or set())
+    raw_source_bodies: dict[str, str] = {}
     for candidate in candidates:
         source_id = str(candidate.get("source_id", "") or "")
         content = str(candidate.get("content", "") or "")
-        if source_id and content.strip() and source_id not in source_bodies:
-            source_bodies[source_id] = content
-    source_bodies[selected_source_id] = selected_content
+        if source_id and content.strip() and source_id not in raw_source_bodies:
+            raw_source_bodies[source_id] = content
+    raw_source_bodies[selected_source_id] = selected_content
+
+    excluded_correlated = sorted(
+        source_id
+        for source_id in raw_source_bodies
+        if source_id != selected_source_id and source_id in suspected
+    )
+    selected_family = _resolve_family_key(selected_source_id, family_map)
+    # Votes are counted per family but the dictionary stays keyed by the real
+    # source id so audit evidence (``anchorSourceIds``) and diagnostics keep
+    # naming actual sources instead of synthetic family keys.
+    source_bodies: dict[str, str] = {selected_source_id: selected_content}
+    seen_families: set[str] = {selected_family}
+    for source_id, content in raw_source_bodies.items():
+        if source_id == selected_source_id or source_id in suspected:
+            continue
+        family_key = _resolve_family_key(source_id, family_map)
+        if family_key in seen_families:
+            continue
+        seen_families.add(family_key)
+        source_bodies[source_id] = content
 
     source_count = len(source_bodies)
     majority_count = source_count // 2 + 1
@@ -277,6 +350,12 @@ def purify_by_line_consensus(
         "applied": False,
         "reason": "pending" if source_count >= MIN_CONSENSUS_SOURCE_COUNT else "insufficient_sources",
         "sourceCount": source_count,
+        "rawSourceCount": len(raw_source_bodies),
+        "independentFamilyCount": source_count,
+        "collapsedMirrorCount": max(
+            0, len(raw_source_bodies) - source_count - len(excluded_correlated)
+        ),
+        "excludedCorrelatedSourceIds": excluded_correlated,
         "majorityCount": majority_count,
         "minimumSourceCount": MIN_CONSENSUS_SOURCE_COUNT,
         "minimumAnchorPeerCount": MIN_ANCHOR_PEER_COUNT,
@@ -400,6 +479,8 @@ def diagnose_line_consensus(
     *,
     selected_source_id: str,
     chapter_title: str = "",
+    family_map: dict[str, str] | None = None,
+    suspected_correlated_sources: set[str] | None = None,
 ) -> dict[str, Any]:
     """Record cross-source paragraph differences without changing published text."""
     _discarded_content, audit = purify_by_line_consensus(
@@ -407,6 +488,8 @@ def diagnose_line_consensus(
         candidates,
         selected_source_id=selected_source_id,
         chapter_title=chapter_title,
+        family_map=family_map,
+        suspected_correlated_sources=suspected_correlated_sources,
     )
     findings = [
         *list(audit.get("removedLines", []) or []),

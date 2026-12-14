@@ -42,6 +42,38 @@ from app.source_plugins.id_codec import (
 from app.source_plugins.loader import PluginLoader
 from app.storage.db import initialize_database
 
+SUSPECT_NON_BODY_TITLE_KEYWORDS = (
+    "请假", "公告", "通知", "声明", "说明", "总结", "感言", "月票", "求票",
+    "上架", "停更", "恢复更新", "道歉", "致歉", "感谢", "加更", "悬赏",
+)
+
+
+def is_suspected_non_body_title(
+    title: str,
+    *,
+    source_word_count: int = 0,
+    content_length: int = 0,
+    has_official_baseline: bool = False,
+    processed: bool = False,
+) -> bool:
+    """Mark a directory entry that is probably not prose.
+
+    This is a diagnostic flag only: it never changes full-text counts, access
+    rules or discovery thresholds. A zero word count alone is not proof that a
+    chapter has no body (mirrors frequently omit ``wordCount``), so the zero
+    count only counts when the official source itself confirmed the row and the
+    stored content is also negligible.
+    """
+    normalized = str(title or "")
+    if any(keyword in normalized for keyword in SUSPECT_NON_BODY_TITLE_KEYWORDS):
+        return True
+    return bool(
+        has_official_baseline
+        and processed
+        and int(source_word_count or 0) <= 0
+        and int(content_length or 0) < 200
+    )
+
 
 def make_library_aggregate_book_url(aggregate_book_id: str) -> str:
     return f"legadohub://aggregate/library/{aggregate_book_id}"
@@ -313,12 +345,12 @@ class LibraryBooksService:
             fetched = max(0, int(row[4] or 0))
             percent = (
                 100
-                if status == "complete"
+                if status == "complete" and total > 0
+                else None
+                if total <= 0
                 else 0
                 if status == "loading_toc"
                 else min(99, round(fetched * 100 / total))
-                if total
-                else 0
             )
             sources.append({
                 "sourceId": source_id,
@@ -360,8 +392,8 @@ class LibraryBooksService:
             "failedChapters": sum(item["failedChapters"] for item in sources),
             "percent": (
                 min(100, round(completed_units * 100 / total_chapters))
-                if total_chapters
-                else 100 if completed == len(sources) else 0
+                if total_chapters and all(item["totalChapters"] > 0 for item in sources)
+                else None
             ),
             "sources": sources,
         }
@@ -396,6 +428,401 @@ class LibraryBooksService:
             "sourceMapRefresh": self.source_map_refresh_state(aggregate_book_id),
             "sourceSnapshotProgress": self.source_snapshot_progress(aggregate_book_id),
         }
+
+    def build_book_diagnostics(self, aggregate_book_id: str) -> dict[str, Any]:
+        """Build admin-only coverage diagnostics for one shared book.
+
+        Only the console calls this. Reader, subscription and Legado responses
+        must never include these fields: they expose internal counts, not URLs.
+        """
+        book = self.get_book(aggregate_book_id)
+        if not book:
+            return {"bookId": aggregate_book_id, "found": False}
+        (
+            book_row,
+            tasks,
+            runs,
+            snapshot_stats,
+            mappings,
+            snapshot_positions,
+        ) = self._load_diagnostics_inputs(aggregate_book_id)
+        if book_row is None:
+            return {"bookId": aggregate_book_id, "found": False}
+
+        user_start = max(1, int(book.get("startChapterIndex", 1) or 1))
+        total_at_subscribe = int(book_row[3] or 0)
+        total_chapters = int(book_row[2] or 0)
+        primary_source_id = str(book_row[6] or "")
+
+        tasks_by_position: dict[int, dict[str, Any]] = {}
+        conflict_positions: set[int] = set()
+        synthetic_tasks: list[dict[str, Any]] = []
+        for row in tasks:
+            position = int(row[1] or 0)
+            alignment: dict[str, Any] = {}
+            try:
+                alignment = json.loads(row[11] or "{}") if row[11] else {}
+            except (TypeError, ValueError):
+                alignment = {}
+            task = {
+                "chapterId": str(row[0] or ""),
+                "chapterIndex": position,
+                "title": str(row[2] or ""),
+                "status": str(row[3] or ""),
+                "previewOnly": bool(row[4]),
+                "manualSupplement": bool(row[5]),
+                "contentLength": int(row[6] or 0),
+                "sourceWordCount": int(row[7] or 0),
+                "nextRetryTime": str(row[8] or ""),
+                "lastErrorCode": str(row[9] or ""),
+                "sourceChapterId": str(row[10] or ""),
+                "selectedContentSource": str(alignment.get("selectedContentSource", "") or ""),
+            }
+            task["syntheticSourceChapterId"] = self._is_synthetic_chapter_id(
+                aggregate_book_id, task["sourceChapterId"]
+            )
+            if task["syntheticSourceChapterId"]:
+                synthetic_tasks.append(
+                    {
+                        "chapterId": task["chapterId"],
+                        "chapterIndex": position,
+                        "status": task["status"],
+                    }
+                )
+            if position <= 0:
+                continue
+            if position in tasks_by_position:
+                conflict_positions.add(position)
+                continue
+            tasks_by_position[position] = task
+
+        max_task_position = max(tasks_by_position, default=0)
+        catalog_positions = max(total_chapters, total_at_subscribe, max_task_position)
+        published_statuses = {"processed", "fallback"}
+
+        full_positions: list[int] = []
+        preview_positions: list[int] = []
+        suspect_positions: list[int] = []
+        manual_positions: list[int] = []
+        failed_positions: list[int] = []
+        selected_positions = 0
+        awaiting_input = 0
+        for position, task in tasks_by_position.items():
+            status = task["status"]
+            if status in published_statuses:
+                selected_positions += 1
+            if status in published_statuses and not task["previewOnly"] and task["contentLength"] > 0:
+                if task["selectedContentSource"] == "third_party_suspect":
+                    suspect_positions.append(position)
+                else:
+                    full_positions.append(position)
+            elif status in published_statuses and task["previewOnly"]:
+                preview_positions.append(position)
+            elif status in {"error", "failed"}:
+                failed_positions.append(position)
+            if task["manualSupplement"]:
+                manual_positions.append(position)
+            if position not in snapshot_positions:
+                awaiting_input += 1
+
+        eligible_positions = 0
+        if primary_source_id:
+            eligible_positions = len(
+                [
+                    position
+                    for position in snapshot_positions
+                    if position in tasks_by_position
+                ]
+            )
+        valid_positions = max(1, catalog_positions)
+        full_set = set(full_positions)
+        latest_full_position = max(full_positions, default=0)
+        latest_full_task = tasks_by_position.get(latest_full_position, {})
+
+        blocker: dict[str, Any] | None = None
+        for position in range(1, valid_positions + 1):
+            if position in full_set:
+                continue
+            task = tasks_by_position.get(position, {})
+            if not task:
+                reason = "catalog_gap"
+            elif task.get("manualSupplement"):
+                reason = "manual_protected"
+            elif task.get("previewOnly"):
+                reason = "preview_only"
+            elif task.get("status") in {"error", "failed"}:
+                reason = task.get("lastErrorCode") or "processing_failed"
+            elif task.get("selectedContentSource") == "third_party_suspect":
+                reason = "suspect_content"
+            elif task.get("status") in {"pending", "placeholder"}:
+                reason = "awaiting_processing"
+            else:
+                reason = "not_published"
+            blocker = {
+                "chapterIndex": position,
+                "title": str(task.get("title", "") or ""),
+                "reason": reason,
+                "nextEligibleAt": str(task.get("nextRetryTime", "") or ""),
+                "lastErrorCode": str(task.get("lastErrorCode", "") or ""),
+            }
+            break
+
+        suspected_non_body = [
+            {
+                "chapterIndex": position,
+                "title": task["title"],
+                "sourceWordCount": task["sourceWordCount"],
+                "status": task["status"],
+            }
+            for position, task in sorted(tasks_by_position.items())
+            if is_suspected_non_body_title(
+                task["title"],
+                source_word_count=task["sourceWordCount"],
+                content_length=task["contentLength"],
+                has_official_baseline=bool(
+                    primary_source_id and self._is_official(primary_source_id)
+                ),
+                processed=task["status"] in published_statuses,
+            )
+        ][:50]
+
+        source_sync = self._build_source_sync_diagnostics(
+            runs=runs,
+            snapshot_stats=snapshot_stats,
+            mappings=mappings,
+        )
+
+        personal_continuous = self._continuous_readable_position(
+            aggregate_book_id, start=user_start
+        )
+
+        return {
+            "bookId": aggregate_book_id,
+            "found": True,
+            "catalogDiscovered": {
+                "positions": catalog_positions,
+                "lastChapterTitle": latest_full_task.get("title", "") if latest_full_task else "",
+                "largestKnownPosition": max_task_position,
+                "verifiedAt": str(book_row[4] or ""),
+                "nextCheckAt": str(book_row[5] or ""),
+                "totalChaptersAtSubscribe": total_at_subscribe,
+            },
+            "sourceSync": source_sync,
+            "localAggregation": {
+                "eligiblePositions": eligible_positions,
+                "awaitingInputPositions": awaiting_input,
+                "identityConflictPositions": len(conflict_positions),
+                "syntheticIdentityTasks": len(synthetic_tasks),
+                "selectedPositions": selected_positions,
+                "publishedPositions": len(full_positions) + len(preview_positions),
+                "failedPositions": len(failed_positions),
+            },
+            "fullCoverage": {
+                "validPositions": catalog_positions,
+                "fullPositions": len(full_positions),
+                "manualPositions": len(manual_positions),
+                "suspectPositions": len(suspect_positions),
+                "previewPositions": len(preview_positions),
+                "ratio": round(len(full_positions) / valid_positions, 4),
+                "latestFullChapterIndex": latest_full_position,
+                "latestFullChapterTitle": str(latest_full_task.get("title", "") or ""),
+                "continuousReadableThroughIndex": personal_continuous,
+            },
+            "blocker": blocker,
+            "identityConflicts": {
+                "positions": sorted(conflict_positions),
+                "syntheticTasks": synthetic_tasks[:50],
+            },
+            "suspectedNonBodyCount": len(suspected_non_body),
+            "suspectedNonBody": suspected_non_body,
+        }
+
+    def _load_diagnostics_inputs(
+        self, aggregate_book_id: str
+    ) -> tuple[
+        sqlite3.Row | None,
+        list[sqlite3.Row],
+        list[sqlite3.Row],
+        list[sqlite3.Row],
+        list[sqlite3.Row],
+        set[int],
+    ]:
+        with self._conn() as conn:
+            book_row = conn.execute(
+                """
+                SELECT status, book_status, total_chapters, total_chapters_at_subscribe,
+                       last_check_time, next_check_time, primary_source_id
+                FROM aggregate_book_tasks
+                WHERE aggregate_book_id = ?
+                """,
+                (aggregate_book_id,),
+            ).fetchone()
+            tasks = conn.execute(
+                """
+                SELECT chapter_id, chapter_index, title, status, preview_only,
+                       manual_supplement, content_length, source_word_count,
+                       next_retry_time, last_error_code, source_chapter_id,
+                       source_alignment_json
+                FROM aggregate_chapter_tasks
+                WHERE aggregate_book_id = ?
+                ORDER BY COALESCE(chapter_index, 0) ASC, chapter_id ASC
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+            runs = conn.execute(
+                """
+                SELECT source_id, source_book_id, status, total_chapters,
+                       matched_chapters, fetched_chapters, failed_chapters,
+                       updated_at, last_error
+                FROM aggregate_source_snapshot_runs
+                WHERE aggregate_book_id = ?
+                ORDER BY source_id ASC, updated_at DESC
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+            snapshot_stats = conn.execute(
+                """
+                SELECT source_id, classification, COUNT(DISTINCT chapter_index)
+                FROM aggregate_source_snapshots
+                WHERE aggregate_book_id = ?
+                GROUP BY source_id, classification
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+            mappings = conn.execute(
+                """
+                SELECT source_id, source_book_id, enabled
+                FROM aggregate_book_sources
+                WHERE aggregate_book_id = ?
+                ORDER BY source_id ASC
+                """,
+                (aggregate_book_id,),
+            ).fetchall()
+            snapshot_positions = {
+                int(row[0] or 0)
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT chapter_index FROM aggregate_source_snapshots
+                    WHERE aggregate_book_id = ?
+                    """,
+                    (aggregate_book_id,),
+                ).fetchall()
+            }
+        return book_row, tasks, runs, snapshot_stats, mappings, snapshot_positions
+
+    @staticmethod
+    def _is_synthetic_chapter_id(aggregate_book_id: str, source_chapter_id: str) -> bool:
+        book_id = str(aggregate_book_id or "").strip()
+        chapter_id = str(source_chapter_id or "").strip()
+        if not book_id or not chapter_id.startswith(f"{book_id}:"):
+            return False
+        suffix = chapter_id[len(book_id) + 1 :]
+        return bool(suffix) and suffix.isdigit()
+
+    @staticmethod
+    def _build_source_sync_diagnostics(
+        *,
+        runs: list[sqlite3.Row],
+        snapshot_stats: list[sqlite3.Row],
+        mappings: list[sqlite3.Row],
+    ) -> dict[str, Any]:
+        run_by_source: dict[str, sqlite3.Row] = {}
+        for row in runs:
+            source_id = str(row[0] or "")
+            if source_id and source_id not in run_by_source:
+                run_by_source[source_id] = row
+        saved_by_source: dict[str, int] = {}
+        full_by_source: dict[str, int] = {}
+        partial_by_source: dict[str, int] = {}
+        for row in snapshot_stats:
+            source_id = str(row[0] or "")
+            classification = str(row[1] or "")
+            count = int(row[2] or 0)
+            saved_by_source[source_id] = saved_by_source.get(source_id, 0) + count
+            if classification == "full":
+                full_by_source[source_id] = full_by_source.get(source_id, 0) + count
+            else:
+                partial_by_source[source_id] = partial_by_source.get(source_id, 0) + count
+
+        sources: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for mapping in mappings:
+            source_id = str(mapping[0] or "")
+            source_book_id = str(mapping[1] or "")
+            if not source_id or (source_id, source_book_id) in seen:
+                continue
+            seen.add((source_id, source_book_id))
+            run = run_by_source.get(source_id)
+            total = int(run[3] or 0) if run is not None else 0
+            saved = saved_by_source.get(source_id, 0)
+            status = str(run[2] or "not_started") if run is not None else "not_started"
+            sources.append(
+                {
+                    "sourceId": source_id,
+                    "sourceBookId": source_book_id,
+                    "enabled": bool(mapping[2]),
+                    "status": status,
+                    "knownChapterCount": total,
+                    "savedChapterCount": saved,
+                    "fullCandidateCount": full_by_source.get(source_id, 0),
+                    "partialCandidateCount": partial_by_source.get(source_id, 0),
+                    "pendingChapterCount": max(0, total - saved),
+                    "percent": (
+                        min(100, round(saved * 100 / total)) if total > 0 else None
+                    ),
+                    "lastVerifiedAt": str(run[7] or "") if run is not None else "",
+                    "nextRecheckAt": "",
+                    "lastError": str(run[8] or "") if run is not None else "",
+                }
+            )
+        for source_id in sorted(set(run_by_source) - {item["sourceId"] for item in sources}):
+            run = run_by_source[source_id]
+            total = int(run[3] or 0)
+            saved = saved_by_source.get(source_id, 0)
+            sources.append(
+                {
+                    "sourceId": source_id,
+                    "sourceBookId": str(run[1] or ""),
+                    "enabled": False,
+                    "status": str(run[2] or "not_started"),
+                    "knownChapterCount": total,
+                    "savedChapterCount": saved,
+                    "fullCandidateCount": full_by_source.get(source_id, 0),
+                    "partialCandidateCount": partial_by_source.get(source_id, 0),
+                    "pendingChapterCount": max(0, total - saved),
+                    "percent": (
+                        min(100, round(saved * 100 / total)) if total > 0 else None
+                    ),
+                    "lastVerifiedAt": str(run[7] or ""),
+                    "nextRecheckAt": "",
+                    "lastError": str(run[8] or ""),
+                }
+            )
+        return {
+            "sourceCount": len(sources),
+            "unknownTotalSourceCount": sum(1 for item in sources if not item["knownChapterCount"]),
+            "sources": sources,
+        }
+
+    def _continuous_readable_position(self, aggregate_book_id: str, *, start: int) -> int:
+        """Return the last position of the uninterrupted readable prefix."""
+        _book, _book_dir, records = self._shared_chapter_catalog(aggregate_book_id)
+        if not records:
+            return max(0, start - 1)
+        positions: dict[int, dict[str, Any]] = {}
+        for record in records:
+            position = int(record.get("chapterIndex", 0) or 0)
+            if position > 0 and position not in positions:
+                positions[position] = record
+        continuous = max(0, start - 1)
+        expected = max(1, start)
+        while True:
+            record = positions.get(expected)
+            if not record or not record.get("hasContent") or not record.get("readChapterId"):
+                break
+            continuous = expected
+            expected += 1
+        return continuous
 
     def _safe_shared_chapter_path(self, book_dir: Path, file_name: str) -> Path | None:
         """Resolve one index-owned chapter path without allowing directory escape."""
@@ -435,27 +862,31 @@ class LibraryBooksService:
             chapter_entries = []
 
         with self._conn() as conn:
-            db_chapters = {
-                int(row[2] or 0): {
-                    "chapterId": str(row[0] or ""),
-                    "sourceChapterId": str(row[1] or ""),
-                    "contentLength": int(row[3] or 0),
-                    "sourceWordCount": int(row[4] or 0),
-                    "previewOnly": bool(row[5]),
-                    "processedAt": str(row[6] or ""),
-                    "volumeName": str(row[7] or "").strip(),
-                }
-                for row in conn.execute(
-                    """
-                    SELECT chapter_id, source_chapter_id, chapter_index,
-                           content_length, source_word_count, preview_only,
-                           last_processed_at, volume_name
-                    FROM aggregate_chapter_tasks
-                    WHERE aggregate_book_id = ?
-                    """,
-                    (aggregate_book_id,),
-                ).fetchall()
-            }
+            db_rows: dict[int, list[dict[str, Any]]] = {}
+            for row in conn.execute(
+                """
+                SELECT chapter_id, source_chapter_id, chapter_index,
+                       content_length, source_word_count, preview_only,
+                       last_processed_at, volume_name, status, content_file_path
+                FROM aggregate_chapter_tasks
+                WHERE aggregate_book_id = ?
+                """,
+                (aggregate_book_id,),
+            ).fetchall():
+                position = int(row[2] or 0)
+                db_rows.setdefault(position, []).append(
+                    {
+                        "chapterId": str(row[0] or ""),
+                        "sourceChapterId": str(row[1] or ""),
+                        "contentLength": int(row[3] or 0),
+                        "sourceWordCount": int(row[4] or 0),
+                        "previewOnly": bool(row[5]),
+                        "processedAt": str(row[6] or ""),
+                        "volumeName": str(row[7] or "").strip(),
+                        "status": str(row[8] or ""),
+                        "contentFilePath": str(row[9] or ""),
+                    }
+                )
 
         records: list[dict[str, Any]] = []
         for entry in chapter_entries:
@@ -466,7 +897,12 @@ class LibraryBooksService:
             chapter_status = str(entry.get("status", "") or "pending")
             file_name = str(entry.get("file", "") or "").strip()
             chapter_path = self._safe_shared_chapter_path(book_dir, file_name)
-            db_chapter = db_chapters.get(chapter_index, {})
+            candidate_rows = db_rows.get(chapter_index, [])
+            identity_conflict = len(candidate_rows) > 1
+            db_chapter = self._select_db_chapter_row(
+                candidate_rows,
+                entry_source_chapter_id=str(entry.get("sourceChapterId", "") or ""),
+            )
             volume_name = str(
                 db_chapter.get("volumeName") or entry.get("volumeName") or ""
             ).strip()
@@ -493,6 +929,24 @@ class LibraryBooksService:
             preview_only = bool(
                 db_chapter.get("previewOnly", chapter_status == "fetched")
             )
+            # A new-format index entry is authoritative for its own published
+            # file; a lagging DB projection must never demote a full chapter.
+            index_publish_version = int(entry.get("publishVersion") or 0)
+            db_content_file = str(db_chapter.get("contentFilePath", "") or "")
+            index_owns_projection = bool(
+                file_name
+                and db_content_file
+                and Path(db_content_file).name == Path(file_name).name
+            )
+            trust_index_flags = bool(
+                entry.get("previewOnly") is not None
+                and (not db_chapter or index_owns_projection or index_publish_version > 0)
+            )
+            if trust_index_flags:
+                preview_only = bool(entry.get("previewOnly"))
+            content_length = int(db_chapter.get("contentLength", 0) or 0)
+            if trust_index_flags and entry.get("contentLength") is not None:
+                content_length = int(entry.get("contentLength") or 0)
             is_vip = bool(entry.get("isVip", preview_only))
             records.append(
                 {
@@ -502,7 +956,7 @@ class LibraryBooksService:
                     "title": chapter_title,
                     "volumeName": volume_name,
                     "status": chapter_status,
-                    "contentLength": int(db_chapter.get("contentLength", 0) or 0),
+                    "contentLength": content_length,
                     "hasContent": bool(chapter_path and chapter_path.is_file()),
                     "processedAt": str(db_chapter.get("processedAt", "") or ""),
                     "sourceWordCount": int(db_chapter.get("sourceWordCount", 0) or 0),
@@ -511,11 +965,44 @@ class LibraryBooksService:
                     "isPay": is_vip and not preview_only,
                     "previewOnly": preview_only,
                     "file": file_name or None,
+                    "identityConflict": identity_conflict,
                     "_chapterPath": chapter_path,
                     "_hasDbProjection": bool(db_chapter),
                 }
             )
         return book, book_dir, records
+
+    @staticmethod
+    def _select_db_chapter_row(
+        candidate_rows: list[dict[str, Any]],
+        *,
+        entry_source_chapter_id: str = "",
+    ) -> dict[str, Any]:
+        """Pick one DB row for a position without losing the others' identity.
+
+        The chapter index holds one entry per position, so a position with
+        several task rows must pick a deterministic representative. An exact
+        ``sourceChapterId`` match wins; otherwise a published row wins, then the
+        most recently processed one.
+        """
+        if not candidate_rows:
+            return {}
+        if entry_source_chapter_id:
+            for row in candidate_rows:
+                if str(row.get("sourceChapterId", "")) == entry_source_chapter_id:
+                    return row
+        ordered = sorted(
+            candidate_rows,
+            key=lambda item: str(item.get("processedAt", "") or ""),
+            reverse=True,
+        )
+        ordered = sorted(
+            ordered,
+            key=lambda item: 0
+            if str(item.get("status", "")) in {"processed", "fallback"}
+            else 1,
+        )
+        return ordered[0]
 
     def _hydrate_shared_chapter_record(
         self,
@@ -1573,7 +2060,7 @@ class LibraryBooksService:
         aggregate_book_id = book["aggregateBookId"]
         raw_book_url = make_library_aggregate_book_url(aggregate_book_id)
         book_id = make_library_book_id(aggregate_book_id)
-        return {
+        injected = {
             "displayType": "aggregate",
             "resultKind": "aggregate",
             "sourceId": VIRTUAL_SOURCE_ID,
@@ -1595,6 +2082,15 @@ class LibraryBooksService:
             "totalChapters": book.get("totalChapters", 0),
             "score": int(score or 0),
         }
+        # Ordering metadata only: ``_public_legado_search_item`` whitelists the
+        # public fields, so none of these reach a client response.
+        if book.get("lastLocalChapterTitle"):
+            injected["localPublishedLastChapter"] = book["lastLocalChapterTitle"]
+        if book.get("updatedAt"):
+            injected["verifiedAt"] = book["updatedAt"]
+        if str(book.get("subscriptionStatus") or "") in {"active", "paused"}:
+            injected["_readingSubscribed"] = True
+        return injected
 
     def list_published_books(self, *, keyword: str = "") -> list[dict[str, Any]]:
         """Return only shared books that are explicitly published and readable."""
